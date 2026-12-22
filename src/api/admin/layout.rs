@@ -226,7 +226,25 @@ impl RequestHandler for UpdateClusterLayoutRequest {
 					));
 				}
 			}
-			layout.staging.get_mut().parameters.update(param.into());
+			if let Some(ec) = param.erasure_coding {
+				check_ec_shape(ec, layout.current().replication_factor)
+					.map_err(Error::bad_request)?;
+				if ec.data_shards > 0 {
+					// every node of the layout, gateways included, must read
+					// and write shards before the layout may ask for them
+					garage
+						.system
+						.check_ec_capability(garage_block::ec_rpc::EC_FORMAT_NEEDED)
+						.map_err(|nodes| {
+							Error::bad_request(format!(
+								"{} node(s) of the cluster do not announce erasure coding: upgrade them, or try again in a few seconds if they have only just started",
+								nodes.len()
+							))
+						})?;
+				}
+			}
+			let merged = merge_parameters(*layout.staging.get().parameters.get(), param);
+			layout.staging.get_mut().parameters.update(merged);
 		}
 
 		garage
@@ -401,14 +419,50 @@ impl From<layout::LayoutParameters> for LayoutParameters {
 	fn from(x: layout::LayoutParameters) -> Self {
 		LayoutParameters {
 			zone_redundancy: x.zone_redundancy.into(),
+			erasure_coding: (x.ec_data_shards > 0).then_some(ErasureCodingShape {
+				data_shards: x.ec_data_shards,
+				parity_shards: x.ec_parity_shards,
+			}),
 		}
 	}
 }
 
-impl From<LayoutParameters> for layout::LayoutParameters {
-	fn from(val: LayoutParameters) -> Self {
-		layout::LayoutParameters {
-			zone_redundancy: val.zone_redundancy.into(),
-		}
+/// What the staged parameters become when a request asks for `param`: what it
+/// does not mention stays as it was
+pub fn merge_parameters(
+	staged: layout::LayoutParameters,
+	param: LayoutParameters,
+) -> layout::LayoutParameters {
+	let mut merged = staged;
+	merged.zone_redundancy = param.zone_redundancy.into();
+	if let Some(ec) = param.erasure_coding {
+		merged.ec_data_shards = ec.data_shards;
+		merged.ec_parity_shards = ec.parity_shards;
 	}
+	merged
+}
+
+/// A shape which can be asked for: `(0, 0)` turns erasure coding off. Checked
+/// against the replication factor, because the small blocks which stay
+/// replicated must survive at least as many losses as the stripes do.
+pub fn check_ec_shape(shape: ErasureCodingShape, replication_factor: usize) -> Result<(), String> {
+	let (k, m) = (shape.data_shards as usize, shape.parity_shards as usize);
+	if k == 0 && m == 0 {
+		return Ok(());
+	}
+	if k < 2 || m < 1 || m > k || k + m > 255 {
+		return Err(format!(
+			"erasure coding needs at least 2 data shards, 1 to as many parity shards as data shards, and at most 255 shards in all; got {} and {}",
+			k, m
+		));
+	}
+	if replication_factor < m + 1 {
+		return Err(format!(
+			"with {} parity shards the replication factor must be at least {}, so that small blocks, which stay replicated, survive as many losses as the stripes; it is {}",
+			m,
+			m + 1,
+			replication_factor
+		));
+	}
+	Ok(())
 }

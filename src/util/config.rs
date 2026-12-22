@@ -8,6 +8,60 @@ use serde::{de, Deserialize};
 use crate::error::Error;
 use crate::socket_address::UnixOrTCPSocketAddress;
 
+/// Metadata fsync durability level
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum MetadataFsync {
+	#[default]
+	Off,
+	Normal,
+	Full,
+}
+
+impl<'de> Deserialize<'de> for MetadataFsync {
+	fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+	where
+		D: de::Deserializer<'de>,
+	{
+		struct MetadataFsyncVisitor;
+
+		impl<'de> de::Visitor<'de> for MetadataFsyncVisitor {
+			type Value = MetadataFsync;
+
+			fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
+				formatter.write_str("a boolean or one of \"off\", \"normal\", \"full\"")
+			}
+
+			fn visit_bool<E>(self, v: bool) -> Result<Self::Value, E>
+			where
+				E: de::Error,
+			{
+				if v {
+					Ok(MetadataFsync::Full)
+				} else {
+					Ok(MetadataFsync::Off)
+				}
+			}
+
+			fn visit_str<E>(self, v: &str) -> Result<Self::Value, E>
+			where
+				E: de::Error,
+			{
+				match v {
+					"off" => Ok(MetadataFsync::Off),
+					"normal" => Ok(MetadataFsync::Normal),
+					"full" => Ok(MetadataFsync::Full),
+					other => Err(E::invalid_value(
+						de::Unexpected::Str(other),
+						&"one of \"off\", \"normal\", \"full\"",
+					)),
+				}
+			}
+		}
+
+		deserializer.deserialize_any(MetadataFsyncVisitor)
+	}
+}
+
 /// Represent the whole configuration
 #[derive(Deserialize, Debug, Clone)]
 pub struct Config {
@@ -16,9 +70,9 @@ pub struct Config {
 	/// Path where to store data. Can be slower, but need higher volume
 	pub data_dir: DataDirEnum,
 
-	/// Whether to fsync after all metadata transactions (disabled by default)
+	/// Metadata fsync mode (off by default; accepts bool or "off"/"normal"/"full")
 	#[serde(default)]
-	pub metadata_fsync: bool,
+	pub metadata_fsync: MetadataFsync,
 	/// Whether to fsync after all data block writes (disabled by default)
 	#[serde(default)]
 	pub data_fsync: bool,
@@ -26,6 +80,13 @@ pub struct Config {
 	/// Disable automatic scrubbing of the data directory
 	#[serde(default)]
 	pub disable_scrub: bool,
+
+	/// Acknowledge a write to an erasure coded bucket when all but one of the
+	/// parity shards are durable (a node is away), instead of refusing it
+	/// (`docs/adr/ADR-003-erasure-coding.md`, section 5). The missing shards
+	/// are rebuilt when the node returns. Off by default.
+	#[serde(default)]
+	pub ec_degraded_ack: bool,
 
 	/// Use local timezone
 	#[serde(default)]
@@ -149,9 +210,157 @@ pub struct Config {
 	#[serde(default = "Default::default")]
 	pub admin: AdminConfig,
 
+	/// Configuration for single-node Write-Ahead Log (ACID WAL)
+	#[serde(default)]
+	pub wal: WalConfig,
+
 	/// Allow punycode in bucket names
 	#[serde(default)]
 	pub allow_punycode: bool,
+}
+
+/// Configuration for the single-node Write-Ahead Log (`[wal]`)
+#[derive(Deserialize, Debug, Clone)]
+pub struct WalConfig {
+	/// Enable single-node WAL durability extension (default: false)
+	#[serde(default)]
+	pub enabled: bool,
+	/// Directory of the log (default: `wal` in the metadata directory)
+	#[serde(default)]
+	pub dir: Option<PathBuf>,
+	/// Total size of the log beyond which writes are refused, which only happens
+	/// if checkpoints stop progressing (default: 1 GiB)
+	#[serde(
+		deserialize_with = "deserialize_capacity",
+		default = "default_wal_max_size"
+	)]
+	pub max_size: usize,
+	/// Maximum block size (in bytes) stored inline in the WAL (default: 65536)
+	#[serde(
+		deserialize_with = "deserialize_capacity",
+		default = "default_wal_inline_block_max"
+	)]
+	pub inline_block_max: usize,
+	/// Target size of each WAL segment file before rotation (default: 64 MiB)
+	#[serde(
+		deserialize_with = "deserialize_capacity",
+		default = "default_wal_segment_size"
+	)]
+	pub segment_size: usize,
+	/// WAL bytes written since last checkpoint before triggering a checkpoint (default: 128 MiB)
+	#[serde(
+		deserialize_with = "deserialize_capacity",
+		default = "default_wal_checkpoint_size"
+	)]
+	pub checkpoint_size: usize,
+	/// Maximum interval in seconds between automatic WAL checkpoints (default: 60)
+	#[serde(default = "default_wal_checkpoint_interval_secs")]
+	pub checkpoint_interval_secs: u64,
+	/// Maximum group-commit batching delay in milliseconds (default: 1)
+	#[serde(default = "default_wal_group_commit_max_delay_ms")]
+	pub group_commit_max_delay_ms: u64,
+	/// Fsync mode used for the underlying metadata DB when WAL is enabled (default: normal)
+	#[serde(default = "default_wal_underlying_db_sync")]
+	pub underlying_db_sync: MetadataFsync,
+}
+
+impl Default for WalConfig {
+	fn default() -> Self {
+		Self {
+			enabled: false,
+			dir: None,
+			max_size: default_wal_max_size(),
+			inline_block_max: default_wal_inline_block_max(),
+			segment_size: default_wal_segment_size(),
+			checkpoint_size: default_wal_checkpoint_size(),
+			checkpoint_interval_secs: default_wal_checkpoint_interval_secs(),
+			group_commit_max_delay_ms: default_wal_group_commit_max_delay_ms(),
+			underlying_db_sync: default_wal_underlying_db_sync(),
+		}
+	}
+}
+
+impl WalConfig {
+	/// Where the log is kept
+	pub fn dir(&self, metadata_dir: &std::path::Path) -> PathBuf {
+		self.dir.clone().unwrap_or_else(|| metadata_dir.join("wal"))
+	}
+
+	/// Refuse settings under which the log cannot do its job
+	pub fn validate(&self) -> Result<(), Error> {
+		const KIB: usize = 1024;
+		const MIB: usize = 1024 * KIB;
+		if !self.enabled {
+			return Ok(());
+		}
+		let check = |ok: bool, message: &str| {
+			if ok {
+				Ok(())
+			} else {
+				Err(Error::Message(format!(
+					"Invalid configuration: {}",
+					message
+				)))
+			}
+		};
+		check(
+			self.inline_block_max <= 16 * MIB,
+			"wal.inline_block_max must be at most 16 MiB",
+		)?;
+		check(
+			(4 * KIB..=1024 * MIB).contains(&self.segment_size),
+			"wal.segment_size must be between 4 KiB and 1 GiB",
+		)?;
+		check(
+			self.checkpoint_size >= 1,
+			"wal.checkpoint_size must not be zero",
+		)?;
+		check(
+			self.checkpoint_interval_secs >= 1,
+			"wal.checkpoint_interval_secs must not be zero",
+		)?;
+		check(
+			self.group_commit_max_delay_ms <= 1000,
+			"wal.group_commit_max_delay_ms must be at most 1000",
+		)?;
+		check(
+			self.max_size / 2 >= self.segment_size && self.max_size >= self.checkpoint_size,
+			"wal.max_size must be at least twice wal.segment_size and at least wal.checkpoint_size",
+		)?;
+		check(
+			self.underlying_db_sync != MetadataFsync::Off,
+			"wal.underlying_db_sync = \"off\" loses checkpointed data on power loss: \
+			 use \"normal\" or \"full\"",
+		)
+	}
+}
+
+fn default_wal_max_size() -> usize {
+	1024 * 1024 * 1024
+}
+
+fn default_wal_inline_block_max() -> usize {
+	65536
+}
+
+fn default_wal_segment_size() -> usize {
+	64 * 1024 * 1024
+}
+
+fn default_wal_checkpoint_size() -> usize {
+	128 * 1024 * 1024
+}
+
+fn default_wal_checkpoint_interval_secs() -> u64 {
+	60
+}
+
+fn default_wal_group_commit_max_delay_ms() -> u64 {
+	1
+}
+
+fn default_wal_underlying_db_sync() -> MetadataFsync {
+	MetadataFsync::Normal
 }
 
 /// Value for `data_dir`: either a single directory or a list of dirs with attributes
@@ -192,6 +401,10 @@ pub struct S3ApiConfig {
 	/// Whether the client configurations should use path-style instead of dns-style
 	#[serde(default)]
 	pub public_endpoint_path_style: Option<bool>,
+	/// Accept `If-Match` / `If-None-Match` on writes although the cluster
+	/// cannot make them atomic (replication factor above 1, or several nodes)
+	#[serde(default)]
+	pub allow_non_atomic_conditional_writes: bool,
 }
 
 /// Configuration for K2V api
@@ -335,6 +548,7 @@ pub fn read_config(config_file: PathBuf) -> Result<Config, Error> {
 	})?;
 
 	let mut config: Config = toml::from_str(&config)?;
+	config.wal.validate()?;
 
 	// when no root domain is configured, force path style
 	if config.s3_api.root_domain.is_none() {
@@ -531,9 +745,48 @@ mod tests {
 
 		let config = super::read_config(path2.to_path_buf())?;
 		assert_eq!("foo", config.rpc_secret.as_ref().unwrap().extract_secret());
+		assert_eq!(config.metadata_fsync, super::MetadataFsync::Off);
 		drop(path2);
 		drop(file2);
 
 		Ok(())
+	}
+
+	#[test]
+	fn test_metadata_fsync_deserialize() -> Result<(), Error> {
+		use super::MetadataFsync;
+
+		let parse = |line: &str| -> Result<MetadataFsync, toml::de::Error> {
+			#[derive(serde::Deserialize)]
+			struct Wrap {
+				#[serde(default)]
+				metadata_fsync: MetadataFsync,
+			}
+			toml::from_str::<Wrap>(line).map(|w| w.metadata_fsync)
+		};
+
+		assert_eq!(parse("")?, MetadataFsync::Off);
+		assert_eq!(parse("metadata_fsync = false")?, MetadataFsync::Off);
+		assert_eq!(parse("metadata_fsync = true")?, MetadataFsync::Full);
+		assert_eq!(parse("metadata_fsync = \"off\"")?, MetadataFsync::Off);
+		assert_eq!(parse("metadata_fsync = \"normal\"")?, MetadataFsync::Normal);
+		assert_eq!(parse("metadata_fsync = \"full\"")?, MetadataFsync::Full);
+		assert!(parse("metadata_fsync = \"invalid\"").is_err());
+
+		Ok(())
+	}
+
+	#[test]
+	fn test_wal_config_defaults() {
+		let cfg = super::WalConfig::default();
+		assert!(!cfg.enabled);
+		assert_eq!(cfg.inline_block_max, 65536);
+		assert_eq!(cfg.segment_size, 64 * 1024 * 1024);
+		assert_eq!(cfg.checkpoint_size, 128 * 1024 * 1024);
+		assert_eq!(cfg.checkpoint_interval_secs, 60);
+		assert_eq!(cfg.group_commit_max_delay_ms, 1);
+		assert_eq!(cfg.underlying_db_sync, super::MetadataFsync::Normal);
+		assert_eq!(cfg.max_size, 1024 * 1024 * 1024);
+		assert_eq!(cfg.dir, None);
 	}
 }

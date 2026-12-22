@@ -33,6 +33,21 @@ impl ReqBody {
 		if more.extra.is_some() {
 			self.expected_checksums.extra = more.extra;
 		}
+		for c in more.extras {
+			if !self
+				.expected_checksums
+				.extras
+				.iter()
+				.any(|existing| existing.algorithm() == c.algorithm())
+			{
+				self.expected_checksums.extras.push(c);
+			}
+		}
+		for algo in more.compute_algos {
+			if !self.expected_checksums.compute_algos.contains(&algo) {
+				self.expected_checksums.compute_algos.push(algo);
+			}
+		}
 		self.checksummer.add_expected(&self.expected_checksums);
 	}
 
@@ -81,6 +96,7 @@ impl ReqBody {
 		let (frame_tx, mut frame_rx) = mpsc::channel::<Frame<Bytes>>(5);
 
 		let join_checksums = tokio::spawn(async move {
+			let mut got_trailer = false;
 			while let Some(frame) = frame_rx.recv().await {
 				match frame.into_data() {
 					Ok(data) => {
@@ -94,13 +110,18 @@ impl ReqBody {
 					Err(frame) => {
 						let trailers = frame.into_trailers().unwrap();
 						let algo = trailer_algorithm.unwrap();
-						expected_checksums.extra = Some(extract_checksum_value(&trailers, algo)?);
+						let val = extract_checksum_value(&trailers, algo)?;
+						if expected_checksums.extra.is_none() {
+							expected_checksums.extra = Some(val);
+						}
+						expected_checksums.extras.push(val);
+						got_trailer = true;
 						break;
 					}
 				}
 			}
 
-			if trailer_algorithm.is_some() && expected_checksums.extra.is_none() {
+			if trailer_algorithm.is_some() && !got_trailer {
 				return Err(Error::bad_request("trailing checksum was not sent"));
 			}
 

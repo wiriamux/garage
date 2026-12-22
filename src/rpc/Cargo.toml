@@ -53,7 +53,7 @@ tokio.workspace = true
 opentelemetry.workspace = true
 
 [features]
-kubernetes-discovery = ["kube", "k8s-openapi", "schemars"]
+kubernetes-discovery = ["kube", "k8s-openapi", "schemars", "rustls"]
 consul-discovery = ["hyper", "hyper-rustls", "hyper-util", "reqwest", "rustls", "thiserror"]
 system-libs = ["sodiumoxide/use-pkg-config"]
 

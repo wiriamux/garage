@@ -23,6 +23,7 @@ impl Cli {
 			BucketOperation::Deny(query) => self.cmd_bucket_deny(query).await,
 			BucketOperation::Website(query) => self.cmd_bucket_website(query).await,
 			BucketOperation::SetQuotas(query) => self.cmd_bucket_set_quotas(query).await,
+			BucketOperation::SetStorage(query) => self.cmd_bucket_set_storage(query).await,
 			BucketOperation::CleanupIncompleteUploads(query) => {
 				self.cmd_cleanup_incomplete_uploads(query).await
 			}
@@ -329,6 +330,12 @@ impl Cli {
 					quotas: None,
 					cors_rules: None,
 					lifecycle_rules: None,
+					default_checksum_algos: None,
+					hash_index_algos: None,
+					compression_level: None,
+					chunking_mode: None,
+					storage_policy: None,
+					cas_dedup_overwrite: None,
 				},
 			})
 			.await?;
@@ -381,7 +388,36 @@ impl Cli {
 					quotas: Some(new_quotas),
 					cors_rules: None,
 					lifecycle_rules: None,
+					default_checksum_algos: None,
+					hash_index_algos: None,
+					compression_level: None,
+					chunking_mode: None,
+					storage_policy: None,
+					cas_dedup_overwrite: None,
 				},
+			})
+			.await?;
+
+		print_bucket_info(&res.0);
+
+		Ok(())
+	}
+
+	pub async fn cmd_bucket_set_storage(&self, opt: SetStorageOpt) -> Result<(), Error> {
+		let body = storage_settings_update(&opt)?;
+
+		let bucket = self
+			.api_request(GetBucketInfoRequest {
+				id: None,
+				global_alias: None,
+				search: Some(opt.bucket.clone()),
+			})
+			.await?;
+
+		let res = self
+			.api_request(UpdateBucketRequest {
+				id: bucket.id.clone(),
+				body,
 			})
 			.await?;
 
@@ -507,6 +543,50 @@ fn print_bucket_info(bucket: &GetBucketInfoResponse) {
 		format!("Objects:\t{}", bucket.objects),
 	];
 
+	if !bucket.hash_index_algos.is_empty() {
+		info.push(format!(
+			"Hash index algos:\t{}",
+			bucket.hash_index_algos.join(", ")
+		));
+	}
+
+	if !bucket.default_checksum_algos.is_empty() {
+		info.push(format!(
+			"Default checksum algos:\t{}",
+			bucket.default_checksum_algos.join(", ")
+		));
+	}
+	match &bucket.compression_level {
+		None | Some(ApiCompressionLevel::Default) => (),
+		Some(ApiCompressionLevel::None) => info.push("Compression:\tnone".into()),
+		Some(ApiCompressionLevel::Level(l)) => info.push(format!("Compression:\tzstd {}", l)),
+	}
+	if let Some(ApiStoragePolicy::ErasureCoded {
+		data_shards,
+		parity_shards,
+		min_block_size,
+	}) = &bucket.storage_policy
+	{
+		info.push(format!(
+			"Storage:\terasure coding {}+{}, blocks of {} bytes or more",
+			data_shards, parity_shards, min_block_size
+		));
+	}
+	if let Some(ApiChunkingMode::FastCdc {
+		min_size,
+		avg_size,
+		max_size,
+	}) = &bucket.chunking_mode
+	{
+		info.push(format!(
+			"Chunking:\tfastcdc:{},{},{}",
+			min_size, avg_size, max_size
+		));
+	}
+	if bucket.cas_dedup_overwrite {
+		info.push("CAS dedup overwrite:\ton".into());
+	}
+
 	if bucket.unfinished_uploads > 0 {
 		info.extend([
 			format!(
@@ -590,4 +670,111 @@ fn print_bucket_info(bucket: &GetBucketInfoResponse) {
 		)
 	}));
 	format_table(key_info);
+}
+
+/// The admin API request for `garage bucket set-storage`
+fn storage_settings_update(opt: &SetStorageOpt) -> Result<UpdateBucketRequestBody, Error> {
+	let algos = |v: &String| -> Vec<String> {
+		if v == "none" {
+			vec![]
+		} else {
+			v.split(',').map(|a| a.trim().to_string()).collect()
+		}
+	};
+
+	let compression_level = match opt.compression.as_deref() {
+		None => None,
+		Some("default") => Some(ApiCompressionLevel::Default),
+		Some("none") => Some(ApiCompressionLevel::None),
+		Some(v) => Some(ApiCompressionLevel::Level(v.parse().ok_or_message(
+			format!("Invalid compression: {} (default, none or a level)", v),
+		)?)),
+	};
+
+	let chunking_mode = match opt.chunking.as_deref() {
+		None => None,
+		Some("fixed") => Some(ApiChunkingMode::Fixed),
+		Some(v) => {
+			let sizes = v
+				.strip_prefix("fastcdc:")
+				.and_then(|s| {
+					s.split(',')
+						.map(|n| n.trim().parse::<usize>().ok())
+						.collect::<Option<Vec<_>>>()
+				})
+				.filter(|sizes| sizes.len() == 3)
+				.ok_or_message(format!(
+					"Invalid chunking mode: {} (fixed or fastcdc:MIN,AVG,MAX)",
+					v
+				))?;
+			Some(ApiChunkingMode::FastCdc {
+				min_size: sizes[0],
+				avg_size: sizes[1],
+				max_size: sizes[2],
+			})
+		}
+	};
+
+	let cas_dedup_overwrite = match opt.cas_dedup_overwrite.as_deref() {
+		None => None,
+		Some("on") => Some(true),
+		Some("off") => Some(false),
+		Some(v) => return Err(Error::Message(format!("Expected on or off, got {}", v))),
+	};
+
+	let storage_policy = match opt.storage_policy.as_deref() {
+		None => None,
+		Some("replicated") => Some(ApiStoragePolicy::Replicated),
+		Some(v) => Some(parse_erasure_policy(v)?),
+	};
+
+	let body = UpdateBucketRequestBody {
+		website_access: None,
+		quotas: None,
+		cors_rules: None,
+		lifecycle_rules: None,
+		default_checksum_algos: opt.default_checksum_algos.as_ref().map(algos),
+		hash_index_algos: opt.hash_index_algos.as_ref().map(algos),
+		compression_level,
+		chunking_mode,
+		cas_dedup_overwrite,
+		storage_policy,
+	};
+
+	if body.default_checksum_algos.is_none()
+		&& body.hash_index_algos.is_none()
+		&& body.compression_level.is_none()
+		&& body.chunking_mode.is_none()
+		&& body.storage_policy.is_none()
+		&& body.cas_dedup_overwrite.is_none()
+	{
+		return Err(Error::Message(
+			"Nothing to change: give at least one setting".to_string(),
+		));
+	}
+	Ok(body)
+}
+
+/// `erasure:DATA+PARITY` or `erasure:DATA+PARITY,MIN_BLOCK_BYTES`
+fn parse_erasure_policy(v: &str) -> Result<ApiStoragePolicy, Error> {
+	let bad = || {
+		Error::Message(format!(
+			"Invalid storage policy: {} (replicated, or erasure:DATA+PARITY[,MIN_BLOCK_BYTES])",
+			v
+		))
+	};
+	let rest = v.strip_prefix("erasure:").ok_or_else(bad)?;
+	let (shape, min) = match rest.split_once(',') {
+		Some((shape, min)) => (shape, Some(min)),
+		None => (rest, None),
+	};
+	let (k, m) = shape.split_once('+').ok_or_else(bad)?;
+	Ok(ApiStoragePolicy::ErasureCoded {
+		data_shards: k.trim().parse().map_err(|_| bad())?,
+		parity_shards: m.trim().parse().map_err(|_| bad())?,
+		min_block_size: match min {
+			Some(n) => n.trim().parse().map_err(|_| bad())?,
+			None => 65_536,
+		},
+	})
 }

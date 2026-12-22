@@ -26,7 +26,7 @@ use crate::api_server::ResBody;
 use crate::encryption::{EncryptionParams, OekDerivationInfo};
 use crate::error::*;
 use crate::generate_public_object_url;
-use crate::put::{extract_metadata_headers, save_stream, ChecksumMode};
+use crate::put::{extract_metadata_headers, save_stream_with_options, ChecksumMode, PutOptions};
 use crate::xml as s3_xml;
 
 pub async fn handle_post_object(
@@ -248,6 +248,7 @@ pub async fn handle_post_object(
 		extra: checksum_algorithm
 			.map(|algo| extract_checksum_value(&params, algo))
 			.transpose()?,
+		..Default::default()
 	};
 
 	let version_uuid = gen_uuid();
@@ -256,6 +257,8 @@ pub async fn handle_post_object(
 		headers,
 		checksum: expected_checksums.extra,
 		checksum_type: expected_checksums.extra.map(|_| ChecksumType::FullObject),
+		extra_checksums: vec![],
+		content_digests: vec![],
 	};
 
 	let encryption = EncryptionParams::new_from_headers(
@@ -277,7 +280,10 @@ pub async fn handle_post_object(
 		api_key,
 	};
 
-	let res = save_stream(
+	let dest_conditions = PutOptions::parse(&head.headers)?;
+	crate::conditional::authorize(&ctx, &dest_conditions)?;
+
+	let res = save_stream_with_options(
 		&ctx,
 		version_uuid,
 		meta,
@@ -285,6 +291,7 @@ pub async fn handle_post_object(
 		StreamLimiter::new(stream, conditions.content_length),
 		&key,
 		ChecksumMode::Verify(expected_checksums),
+		dest_conditions,
 	)
 	.await?;
 

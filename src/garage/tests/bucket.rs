@@ -152,3 +152,76 @@ async fn test_bucket_perms() {
 
 	assert!(hb().await.is_err());
 }
+
+#[tokio::test]
+async fn test_bucket_set_storage_cli() {
+	let ctx = common::context();
+	let bucket = ctx.create_bucket("cli-set-storage");
+	let garage = |args: &[&str]| {
+		ctx.garage
+			.command()
+			.args(["bucket"])
+			.args(args)
+			.output()
+			.unwrap()
+	};
+	let info = || String::from_utf8(garage(&["info", &bucket]).stdout).unwrap();
+
+	let set = garage(&[
+		"set-storage",
+		&bucket,
+		"--default-checksum-algos",
+		"sha256,blake3",
+		"--hash-index-algos",
+		"blake3",
+		"--compression",
+		"-5",
+		"--chunking",
+		"fastcdc:4096,16384,65536",
+		"--cas-dedup-overwrite",
+		"on",
+	]);
+	assert!(set.status.success(), "{:?}", set);
+	let out = info();
+	for wanted in [
+		"SHA256, BLAKE3",
+		"Hash index algos:",
+		"zstd -5",
+		"fastcdc:4096,16384,65536",
+		"CAS dedup overwrite:",
+	] {
+		assert!(out.contains(wanted), "{} missing from:\n{}", wanted, out);
+	}
+
+	// Every setting can be turned off again
+	let reset = garage(&[
+		"set-storage",
+		&bucket,
+		"--default-checksum-algos",
+		"none",
+		"--hash-index-algos",
+		"none",
+		"--compression",
+		"default",
+		"--chunking",
+		"fixed",
+		"--cas-dedup-overwrite",
+		"off",
+	]);
+	assert!(reset.status.success(), "{:?}", reset);
+	let out = info();
+	for gone in ["checksum algos", "Hash index", "zstd", "fastcdc", "dedup"] {
+		assert!(!out.contains(gone), "{} still in:\n{}", gone, out);
+	}
+
+	// Bad input changes nothing and is reported
+	for bad in [
+		&["set-storage", &bucket][..],
+		&["set-storage", &bucket, "--chunking", "fastcdc:1,2"],
+		&["set-storage", &bucket, "--compression", "99"],
+		&["set-storage", &bucket, "--cas-dedup-overwrite", "maybe"],
+		&["set-storage", &bucket, "--hash-index-algos", "CRC32"],
+	] {
+		assert!(!garage(bad).status.success(), "accepted: {:?}", bad);
+	}
+}

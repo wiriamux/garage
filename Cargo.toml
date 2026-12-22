@@ -2,6 +2,7 @@
 resolver = "2"
 members = [
 	"src/db",
+	"src/failpoint",
 	"src/util",
 	"src/net",
 	"src/rpc",
@@ -13,6 +14,7 @@ members = [
 	"src/api/k2v",
 	"src/api/admin",
 	"src/web",
+	"src/wal",
 	"src/garage",
 	"src/k2v-client",
 	"src/format-table",
@@ -30,12 +32,14 @@ garage_api_admin = { version = "2.6.0", path = "src/api/admin" }
 garage_api_s3 = { version = "2.6.0", path = "src/api/s3" }
 garage_api_k2v = { version = "2.6.0", path = "src/api/k2v" }
 garage_block = { version = "2.6.0", path = "src/block" }
+garage_failpoint = { version = "2.6.0", path = "src/failpoint" }
 garage_db = { version = "2.6.0", path = "src/db", default-features = false }
 garage_model = { version = "2.6.0", path = "src/model", default-features = false }
 garage_net = { version = "2.6.0", path = "src/net" }
 garage_rpc = { version = "2.6.0", path = "src/rpc" }
 garage_table = { version = "2.6.0", path = "src/table" }
 garage_util = { version = "2.6.0", path = "src/util" }
+garage_wal = { version = "2.6.0", path = "src/wal" }
 garage_web = { version = "2.6.0", path = "src/web" }
 k2v-client = { version = "0.0.4", path = "src/k2v-client" }
 
@@ -47,6 +51,7 @@ async-trait = "0.1"
 backtrace = "0.3"
 base64 = "0.22"
 blake2 = "0.10"
+blake3 = "1.8"
 bytes = "1.11"
 bytesize = "2.3"
 cfg-if = "1.0"
@@ -74,6 +79,7 @@ paste = "1.0"
 pin-project = "1.1"
 pnet_datalink = "0.35"
 rand = "0.9"
+reed-solomon-simd = "3"
 sha1 = "0.10"
 sha2 = "0.10"
 subtle = "2.6.1"
@@ -93,15 +99,15 @@ tracing-journald = "0.3"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
 
 heed = { version = "0.22", default-features = false, features = [] }
-rusqlite = { version = "0.38", features = ["fallible_uint"] }
+rusqlite = { version = "0.41", features = ["fallible_uint"] }
 r2d2 = "0.8"
-r2d2_sqlite = "0.32"
+r2d2_sqlite = "0.36"
 fjall = "2.11"
 
 async-compression = { version = "0.4", features = ["tokio", "zstd"] }
 zstd = { version = "0.14", default-features = false }
 
-quick-xml = { version = "0.39", features = ["serialize"] }
+quick-xml = { version = "0.41", features = ["serialize"] }
 rmp-serde = "1.3"
 serde = { version = "1.0", default-features = false, features = ["derive", "rc"] }
 serde_bytes = "0.11"
@@ -110,12 +116,13 @@ toml = { version = "0.9", default-features = false, features = ["parse", "serde"
 utoipa = { version = "5.4", features = ["chrono"] }
 
 # newer version requires rust edition 2021
-k8s-openapi = { version = "0.27", features = ["v1_35"] }
-kube = { version = "3.0", default-features = false, features = [
+k8s-openapi = { version = "0.29", features = ["v1_35"] }
+kube = { version = "5.3", default-features = false, features = [
     "runtime",
     "derive",
     "client",
     "rustls-tls",
+    "ring",
 ] }
 schemars = "1.2"
 reqwest = { version = "0.13", default-features = false, features = [
@@ -182,11 +189,12 @@ assert-json-diff = "2.0"
 rustc_version = "0.4"
 static_init = "1.0"
 aws-smithy-runtime = { version = "1.9", default-features = false, features = [
-    "tls-rustls",
+    "default-https-client",
 ] }
 aws-sdk-config = { version = "1.99", default-features = false }
 aws-sdk-s3 = { version = "1.121", default-features = false, features = [
     "rt-tokio",
+    "default-https-client",
 ] }
 
 [profile.dev]

@@ -12,7 +12,7 @@ const UTF8_FILENAME: &str = "café-日本語.txt";
 const UTF8_CONTENT_DISPOSITION: &str = "attachment; filename=\"копия файла.jpg\"";
 const BOUNDARY: &str = "boundary-garage-integ-test";
 
-async fn send_post_object(
+pub(crate) async fn send_post_object(
 	ctx: &common::Context,
 	bucket: &str,
 	key_field: &str,

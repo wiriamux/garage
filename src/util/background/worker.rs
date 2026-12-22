@@ -200,9 +200,10 @@ impl WorkerHandler {
 					self.last_error = Some((format!("{}", e), now_msec()));
 					// Sleep a bit so that error won't repeat immediately, exponential backoff
 					// strategy (min 1sec, max ~60sec)
-					self.state = WorkerState::Throttled(
-						(1.5f32).powf(std::cmp::min(10, self.consecutive_errors - 1) as f32),
-					);
+					self.state =
+						WorkerState::Throttled(
+							(1.5f32).powf(std::cmp::min(10, self.consecutive_errors - 1) as f32),
+						);
 				}
 			},
 			WorkerState::Throttled(delay) => {

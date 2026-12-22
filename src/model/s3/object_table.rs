@@ -288,6 +288,7 @@ mod v010 {
 		Crc64Nvme,
 		Sha1,
 		Sha256,
+		Blake3,
 	}
 
 	/// Checksum value for x-amz-checksum-algorithm
@@ -299,6 +300,7 @@ mod v010 {
 		Crc64Nvme(#[serde(with = "serde_bytes")] [u8; 8]),
 		Sha1(#[serde(with = "serde_bytes")] [u8; 20]),
 		Sha256(#[serde(with = "serde_bytes")] [u8; 32]),
+		Blake3(#[serde(with = "serde_bytes")] [u8; 32]),
 	}
 
 	impl garage_util::migrate::Migrate for Object {
@@ -501,6 +503,14 @@ mod v2 {
 		// ObjectVersionMetaInner::migrate (because it cannot take an argument
 		// that says whether the object was multipart or not)
 		pub checksum_type: Option<ChecksumType>,
+		/// Additional verified checksums stored alongside the primary `checksum`
+		/// (e.g. multi-hash PUT or per-bucket CAS default algorithms).
+		#[serde(default, skip_serializing_if = "Vec::is_empty")]
+		pub extra_checksums: Vec<ChecksumValue>,
+		/// Digests of the whole content, for objects whose `checksum` does not
+		/// cover it (composite multipart checksums). Used by the hash index.
+		#[serde(default, skip_serializing_if = "Vec::is_empty")]
+		pub content_digests: Vec<ChecksumValue>,
 	}
 
 	pub type HeaderList = Vec<(String, String)>;
@@ -600,12 +610,57 @@ mod v2 {
 				headers: old.headers,
 				checksum: old.checksum,
 				checksum_type: None,
+				extra_checksums: vec![],
+				content_digests: vec![],
 			}
 		}
 	}
 }
 
-pub use v2::*;
+/// Fork format. The records are laid out like v2, but carry checksums that
+/// older binaries would silently drop (and virtual extents refer to them): the
+/// distinct version marker makes such binaries refuse them.
+mod v3 {
+	use garage_util::data::Uuid;
+	use serde::{Deserialize, Serialize};
+
+	use super::v2;
+	pub use v2::{
+		ChecksumAlgorithm, ChecksumType, ChecksumValue, HeaderList, ObjectVersion,
+		ObjectVersionData, ObjectVersionEncryption, ObjectVersionMeta, ObjectVersionMetaInner,
+		ObjectVersionState,
+	};
+
+	/// An object
+	#[derive(PartialEq, Eq, Clone, Debug, Serialize, Deserialize)]
+	#[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
+	pub struct Object {
+		/// The bucket in which the object is stored, used as partition key
+		pub bucket_id: Uuid,
+
+		/// The key at which the object is stored in its bucket, used as sorting key
+		pub key: String,
+
+		/// The list of currently stored versions of the object
+		pub(super) versions: Vec<ObjectVersion>,
+	}
+
+	impl garage_util::migrate::Migrate for Object {
+		const VERSION_MARKER: &'static [u8] = b"GwF1s3ob";
+
+		type Previous = v2::Object;
+
+		fn migrate(old: v2::Object) -> Object {
+			Object {
+				bucket_id: old.bucket_id,
+				key: old.key,
+				versions: old.versions,
+			}
+		}
+	}
+}
+
+pub use v3::*;
 
 impl Object {
 	/// Initialize an Object struct from parts
@@ -740,6 +795,98 @@ impl ChecksumValue {
 			ChecksumValue::Crc64Nvme(_) => ChecksumAlgorithm::Crc64Nvme,
 			ChecksumValue::Sha1(_) => ChecksumAlgorithm::Sha1,
 			ChecksumValue::Sha256(_) => ChecksumAlgorithm::Sha256,
+			ChecksumValue::Blake3(_) => ChecksumAlgorithm::Blake3,
+		}
+	}
+
+	/// Return the raw digest bytes of this checksum value.
+	pub fn as_bytes(&self) -> &[u8] {
+		match self {
+			ChecksumValue::Crc32(b) => b,
+			ChecksumValue::Crc32c(b) => b,
+			ChecksumValue::Crc64Nvme(b) => b,
+			ChecksumValue::Sha1(b) => b,
+			ChecksumValue::Sha256(b) => b,
+			ChecksumValue::Blake3(b) => b,
+		}
+	}
+}
+
+impl ObjectVersionMeta {
+	/// Digests of the object's content, as opposed to digests of digests.
+	/// Empty for encrypted objects.
+	pub fn content_digests(&self) -> Vec<ChecksumValue> {
+		let inner = match &self.encryption {
+			ObjectVersionEncryption::Plaintext { inner } => inner,
+			ObjectVersionEncryption::SseC { .. } => return vec![],
+		};
+		// Records that predate checksum types: a multipart etag means that
+		// the checksum, if any, is composite
+		let composite = match inner.checksum_type {
+			Some(ChecksumType::Composite) => true,
+			Some(ChecksumType::FullObject) => false,
+			None => self.etag.contains('-'),
+		};
+		let mut out = if composite {
+			vec![]
+		} else {
+			inner.all_checksums()
+		};
+		for c in &inner.content_digests {
+			if !out.iter().any(|x| x.algorithm() == c.algorithm()) {
+				out.push(*c);
+			}
+		}
+		out
+	}
+}
+
+impl ObjectVersionMetaInner {
+	/// Return all stored checksums (primary `checksum` followed by `extra_checksums`),
+	/// deduplicated by algorithm.
+	pub fn all_checksums(&self) -> Vec<ChecksumValue> {
+		let mut out = Vec::new();
+		if let Some(c) = self.checksum {
+			out.push(c);
+		}
+		for c in &self.extra_checksums {
+			if !out
+				.iter()
+				.any(|existing| existing.algorithm() == c.algorithm())
+			{
+				out.push(*c);
+			}
+		}
+		out
+	}
+
+	/// Return the stored checksum for a given algorithm, if present.
+	pub fn get_checksum(&self, algo: ChecksumAlgorithm) -> Option<ChecksumValue> {
+		if let Some(c) = self.checksum {
+			if c.algorithm() == algo {
+				return Some(c);
+			}
+		}
+		self.extra_checksums
+			.iter()
+			.copied()
+			.find(|c| c.algorithm() == algo)
+	}
+
+	/// Merge a list of verified checksums into `checksum` and `extra_checksums`,
+	/// deduplicated by algorithm while preserving `self.checksum` if already set.
+	pub fn merge_checksums(&mut self, checksums: impl IntoIterator<Item = ChecksumValue>) {
+		for c in checksums {
+			if self.checksum.is_none() {
+				self.checksum = Some(c);
+			} else if self.checksum.map(|x| x.algorithm()) != Some(c.algorithm())
+				&& !self
+					.extra_checksums
+					.iter()
+					.any(|existing| existing.algorithm() == c.algorithm())
+			{
+				self.extra_checksums.push(c);
+			}
 		}
 	}
 }
@@ -808,6 +955,12 @@ impl TableSchema for ObjectTable {
 
 		// 2. Enqueue propagation deletions to version table
 		if let (Some(old_v), Some(new_v)) = (old, new) {
+			// Tests use this to observe the time before the deletion reaches
+			// the version table
+			let delayed = garage_util::failpoint::is_armed(
+				"version_cleanup",
+				&format!("{}/{}", hex::encode(old_v.bucket_id), old_v.key),
+			);
 			for v in old_v.versions.iter() {
 				let new_v_id = new_v
 					.versions
@@ -821,7 +974,7 @@ impl TableSchema for ObjectTable {
 							&& v.state != ObjectVersionState::Aborted
 					}
 				};
-				if delete_version {
+				if delete_version && !delayed {
 					let deleted_version = Version::new(
 						v.uuid,
 						VersionBacklink::Object {
@@ -925,5 +1078,95 @@ impl CountedItem for Object {
 			(UNFINISHED_UPLOADS, n_unfinished_uploads as i64),
 			(BYTES, n_bytes as i64),
 		]
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+	use garage_util::migrate::Migrate;
+
+	#[test]
+	fn legacy_object_version_meta_inner_decodes_without_extra_checksums() {
+		// v2 record without extra_checksums (skip_serializing_if = "Vec::is_empty" omits the field)
+		let legacy_v2 = ObjectVersionMetaInner {
+			headers: vec![("content-type".into(), "application/octet-stream".into())],
+			checksum: Some(ChecksumValue::Sha1([1u8; 20])),
+			checksum_type: Some(ChecksumType::FullObject),
+			extra_checksums: vec![],
+			content_digests: vec![],
+		};
+		let encoded = legacy_v2.encode().unwrap();
+		let decoded = ObjectVersionMetaInner::decode(&encoded).unwrap();
+		assert_eq!(decoded, legacy_v2);
+		assert!(decoded.extra_checksums.is_empty());
+
+		// v010 record migration
+		let legacy_v010 = v010::ObjectVersionMetaInner {
+			headers: vec![("x-amz-meta-k".into(), "v".into())],
+			checksum: Some(ChecksumValue::Sha256([2u8; 32])),
+		};
+		let encoded_v010 = legacy_v010.encode().unwrap();
+		let migrated = ObjectVersionMetaInner::decode(&encoded_v010).unwrap();
+		assert_eq!(migrated.checksum, Some(ChecksumValue::Sha256([2u8; 32])));
+		assert!(migrated.extra_checksums.is_empty());
+	}
+
+	#[test]
+	fn blake3_and_extra_checksums_roundtrip_and_helpers() {
+		let mut meta = ObjectVersionMetaInner {
+			headers: vec![],
+			checksum: Some(ChecksumValue::Sha1([0x11; 20])),
+			checksum_type: Some(ChecksumType::FullObject),
+			extra_checksums: vec![],
+			content_digests: vec![],
+		};
+		meta.merge_checksums([
+			ChecksumValue::Sha1([0x99; 20]), // duplicate algo should not overwrite primary
+			ChecksumValue::Sha256([0x22; 32]),
+			ChecksumValue::Blake3([0x33; 32]),
+			ChecksumValue::Blake3([0x44; 32]), // duplicate algo should be ignored
+		]);
+
+		assert_eq!(
+			meta.all_checksums(),
+			vec![
+				ChecksumValue::Sha1([0x11; 20]),
+				ChecksumValue::Sha256([0x22; 32]),
+				ChecksumValue::Blake3([0x33; 32]),
+			]
+		);
+		assert_eq!(
+			meta.get_checksum(ChecksumAlgorithm::Blake3),
+			Some(ChecksumValue::Blake3([0x33; 32]))
+		);
+
+		let encoded = meta.encode().unwrap();
+		let decoded = ObjectVersionMetaInner::decode(&encoded).unwrap();
+		assert_eq!(decoded, meta);
+	}
+}
+
+#[cfg(test)]
+mod format_tests {
+	use super::*;
+	use garage_util::migrate::Migrate;
+
+	#[test]
+	fn objects_migrate_and_old_readers_refuse_the_new_format() {
+		let old = v2::Object {
+			bucket_id: Uuid::from([1; 32]),
+			key: "k".into(),
+			versions: vec![ObjectVersion {
+				uuid: Uuid::from([2; 32]),
+				timestamp: 3,
+				state: ObjectVersionState::Aborted,
+			}],
+		};
+		let new = Object::decode(&old.encode().unwrap()).unwrap();
+		assert_eq!(new.versions(), &old.versions[..]);
+		let bytes = new.encode().unwrap();
+		assert_eq!(Object::decode(&bytes).unwrap(), new);
+		assert!(v2::Object::decode(&bytes).is_none());
 	}
 }

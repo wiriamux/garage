@@ -1,0 +1,22 @@
+[package]
+name = "garage_failpoint"
+version = "2.6.0"
+authors = ["Wiriamu <332125173+wiriamux@users.noreply.github.com>"]
+edition = "2021"
+license = "AGPL-3.0"
+description = "Deterministic fault-injection points for Garage tests (compiled out unless `enabled`)"
+repository = "https://git.deuxfleurs.fr/Deuxfleurs/garage"
+readme = "../../README.md"
+
+[lib]
+path = "lib.rs"
+
+[dependencies]
+tokio = { workspace = true, features = ["time"], optional = true }
+
+[features]
+# Only ever turned on by dev-dependencies
+enabled = ["dep:tokio"]
+
+[lints]
+workspace = true

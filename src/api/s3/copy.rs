@@ -1,4 +1,5 @@
 use std::pin::Pin;
+use std::sync::Arc;
 
 use futures::{stream, stream::Stream, StreamExt, TryStreamExt};
 
@@ -16,7 +17,9 @@ use garage_util::data::*;
 use garage_util::error::Error as GarageError;
 use garage_util::time::*;
 
+use garage_model::garage::Garage;
 use garage_model::s3::block_ref_table::*;
+use garage_model::s3::ec_block_ref_table::EcBlockRef;
 use garage_model::s3::mpu_table::*;
 use garage_model::s3::object_table::*;
 use garage_model::s3::version_table::*;
@@ -30,8 +33,8 @@ use crate::error::*;
 use crate::get::{check_version_not_deleted, full_object_byte_stream, PreconditionHeaders};
 use crate::multipart;
 use crate::put::{
-	check_quotas, extract_metadata_headers, next_timestamp, save_stream, ChecksumMode,
-	SaveStreamResult,
+	check_quotas, extract_metadata_headers, next_timestamp, save_stream_with_options, ChecksumMode,
+	InterruptedCleanup, PutOptions, SaveStreamResult,
 };
 use crate::website::X_AMZ_WEBSITE_REDIRECT_LOCATION;
 use crate::xml::{self as s3_xml, xmlns_tag};
@@ -53,6 +56,10 @@ pub async fn handle_copy(
 	dest_key: &String,
 ) -> Result<Response<ResBody>, Error> {
 	let copy_precondition = PreconditionHeaders::parse_copy_source(req)?;
+
+	// Preconditions on the destination key
+	let conditions = PutOptions::parse(req.headers())?;
+	crate::conditional::check_early(&ctx, dest_key, &conditions).await?;
 
 	let checksum_algorithm = request_checksum_algorithm(req.headers())?;
 
@@ -129,6 +136,8 @@ pub async fn handle_copy(
 		},
 		checksum: source_checksum,
 		checksum_type: source_checksum_type,
+		extra_checksums: source_object_meta_inner.extra_checksums.clone(),
+		content_digests: source_object_meta_inner.content_digests.clone(),
 	};
 
 	// Do actual object copying
@@ -161,8 +170,12 @@ pub async fn handle_copy(
 	// as returned in the CopyObjectResult XML body.
 	// In the recopy + recalculate case, the checksum value is only known
 	// after the copy has been done, so we don't return it here.
-	let (dest_checksum, dest_checksum_type) = if !must_recopy {
-		(dest_object_meta.checksum, dest_object_meta.checksum_type)
+	let (dest_checksum, dest_checksum_type, dest_extra_checksums) = if !must_recopy {
+		(
+			dest_object_meta.checksum,
+			dest_object_meta.checksum_type,
+			dest_object_meta.extra_checksums.clone(),
+		)
 	} else {
 		(
 			match checksum_mode_is_verify {
@@ -170,6 +183,10 @@ pub async fn handle_copy(
 				false => None,
 			},
 			checksum_algorithm.map(|_| ChecksumType::FullObject),
+			match checksum_mode_is_verify {
+				true => dest_object_meta.extra_checksums.clone(),
+				false => vec![],
+			},
 		)
 	};
 
@@ -189,6 +206,7 @@ pub async fn handle_copy(
 			source_version,
 			source_version_data,
 			source_version_meta,
+			&conditions,
 		)
 		.await?
 	} else {
@@ -199,12 +217,15 @@ pub async fn handle_copy(
 				md5: None,
 				sha256: None,
 				extra: source_checksum,
+				extras: source_object_meta_inner.all_checksums(),
+				compute_algos: vec![],
 			})
 		};
 		// For multipart uploads that had a composite checksum, set checksum type
 		// to full object as it will be recalculated.
 		let dest_object_meta = ObjectVersionMetaInner {
 			checksum_type: checksum_algorithm.map(|_| ChecksumType::FullObject),
+			extra_checksums: dest_extra_checksums.clone(),
 			..dest_object_meta
 		};
 
@@ -221,34 +242,44 @@ pub async fn handle_copy(
 			source_version_data,
 			source_encryption,
 			checksum_mode,
+			conditions,
 		)
 		.await?
+	};
+
+	let mut all_dest_checksums = dest_extra_checksums;
+	if let Some(c) = dest_checksum {
+		if !all_dest_checksums
+			.iter()
+			.any(|existing| existing.algorithm() == c.algorithm())
+		{
+			all_dest_checksums.insert(0, c);
+		}
+	}
+	let find_checksum = |algo: ChecksumAlgorithm| {
+		all_dest_checksums
+			.iter()
+			.find(|c| c.algorithm() == algo)
+			.map(|c| match c {
+				ChecksumValue::Crc32(x) => s3_xml::Value(BASE64_STANDARD.encode(x)),
+				ChecksumValue::Crc32c(x) => s3_xml::Value(BASE64_STANDARD.encode(x)),
+				ChecksumValue::Crc64Nvme(x) => s3_xml::Value(BASE64_STANDARD.encode(x)),
+				ChecksumValue::Sha1(x) => s3_xml::Value(BASE64_STANDARD.encode(x)),
+				ChecksumValue::Sha256(x) => s3_xml::Value(BASE64_STANDARD.encode(x)),
+				ChecksumValue::Blake3(x) => s3_xml::Value(BASE64_STANDARD.encode(x)),
+			})
 	};
 
 	let last_modified = msec_to_rfc3339(res.version_timestamp);
 	let result = CopyObjectResult {
 		last_modified: s3_xml::Value(last_modified),
 		etag: s3_xml::Value(format!("\"{}\"", res.etag)),
-		checksum_crc32: match &dest_checksum {
-			Some(ChecksumValue::Crc32(x)) => Some(s3_xml::Value(BASE64_STANDARD.encode(x))),
-			_ => None,
-		},
-		checksum_crc32c: match &dest_checksum {
-			Some(ChecksumValue::Crc32c(x)) => Some(s3_xml::Value(BASE64_STANDARD.encode(x))),
-			_ => None,
-		},
-		checksum_crc64nvme: match &dest_checksum {
-			Some(ChecksumValue::Crc64Nvme(x)) => Some(s3_xml::Value(BASE64_STANDARD.encode(x))),
-			_ => None,
-		},
-		checksum_sha1: match &dest_checksum {
-			Some(ChecksumValue::Sha1(x)) => Some(s3_xml::Value(BASE64_STANDARD.encode(x))),
-			_ => None,
-		},
-		checksum_sha256: match &dest_checksum {
-			Some(ChecksumValue::Sha256(x)) => Some(s3_xml::Value(BASE64_STANDARD.encode(x))),
-			_ => None,
-		},
+		checksum_crc32: find_checksum(ChecksumAlgorithm::Crc32),
+		checksum_crc32c: find_checksum(ChecksumAlgorithm::Crc32c),
+		checksum_crc64nvme: find_checksum(ChecksumAlgorithm::Crc64Nvme),
+		checksum_sha1: find_checksum(ChecksumAlgorithm::Sha1),
+		checksum_sha256: find_checksum(ChecksumAlgorithm::Sha256),
+		checksum_blake3: find_checksum(ChecksumAlgorithm::Blake3),
 		checksum_type: dest_checksum_type.map(|ty| {
 			s3_xml::Value(
 				match ty {
@@ -285,6 +316,7 @@ async fn handle_copy_metaonly(
 	source_version: &ObjectVersion,
 	source_version_data: &ObjectVersionData,
 	source_version_meta: &ObjectVersionMeta,
+	conditions: &PutOptions,
 ) -> Result<SaveStreamResult, Error> {
 	let ReqCtx {
 		ref garage,
@@ -299,6 +331,15 @@ async fn handle_copy_metaonly(
 		.await?;
 	let new_timestamp = next_timestamp(existing_object.as_ref());
 
+	let preserved_checksums = dest_info.object_meta.all_checksums();
+	let content_digests = ObjectVersionMeta {
+		encryption: ObjectVersionEncryption::Plaintext {
+			inner: dest_info.object_meta.clone(),
+		},
+		size: source_version_meta.size,
+		etag: source_version_meta.etag.clone(),
+	}
+	.content_digests();
 	let new_meta = ObjectVersionMeta {
 		encryption: dest_info.encryption.encrypt_meta(dest_info.object_meta)?,
 		size: source_version_meta.size,
@@ -309,6 +350,7 @@ async fn handle_copy_metaonly(
 		version_uuid: dest_info.uuid,
 		version_timestamp: new_timestamp,
 		etag: new_meta.etag.clone(),
+		checksums: preserved_checksums,
 	};
 
 	// Check quotas taking into account new object copy
@@ -333,7 +375,10 @@ async fn handle_copy_metaonly(
 				dest_info.key.to_string(),
 				vec![dest_object_version],
 			);
-			garage.object_table.insert(&dest_object).await?;
+			let guard =
+				crate::conditional::lock_and_check(&ctx, dest_info.key, conditions, new_timestamp)
+					.await?;
+			crate::conditional::insert_committed(garage, dest_object, guard).await?;
 		}
 		ObjectVersionData::FirstBlock(_meta, first_block_hash) => {
 			// Get block list from source version
@@ -343,6 +388,16 @@ async fn handle_copy_metaonly(
 				.await?;
 			let source_version = source_version.ok_or(Error::NoSuchKey)?;
 			check_version_not_deleted(&source_version)?;
+
+			// Aborts the copy, releasing its block references, unless we get
+			// to the end
+			let mut cleanup = InterruptedCleanup::new(
+				garage,
+				dest_bucket_id,
+				dest_info.key,
+				dest_info.uuid,
+				new_timestamp,
+			);
 
 			// Write an "uploading" marker in Object table
 			// This holds a reference to the object in the Version table
@@ -383,19 +438,25 @@ async fn handle_copy_metaonly(
 			for (bk, bv) in source_version.blocks.items().iter() {
 				dest_version.blocks.put(*bk, *bv);
 			}
-			let dest_block_refs = dest_version
-				.blocks
-				.items()
-				.iter()
-				.map(|b| BlockRef {
-					block: b.1.hash,
-					version: dest_uuid,
-					deleted: false.into(),
-				})
-				.collect::<Vec<_>>();
+			let (dest_block_refs, dest_ec_refs) = garage_model::s3::ec_block_ref_table::split_refs(
+				dest_uuid,
+				dest_version.blocks.items().iter().map(|b| &b.1),
+				false,
+			);
 			futures::try_join!(
 				garage.version_table.insert(&dest_version),
 				garage.block_ref_table.insert_many(&dest_block_refs[..]),
+				async {
+					// no erasure coded block: nothing to write, and a cluster
+					// without shard slots could not take the write
+					if dest_ec_refs.is_empty() {
+						return Ok(());
+					}
+					garage
+						.ec_block_ref_table
+						.insert_many(&dest_ec_refs[..])
+						.await
+				},
 			)?;
 
 			// Insert final object
@@ -417,9 +478,26 @@ async fn handle_copy_metaonly(
 				dest_info.key.to_string(),
 				vec![dest_object_version],
 			);
-			garage.object_table.insert(&dest_object).await?;
+			let guard =
+				crate::conditional::lock_and_check(&ctx, dest_info.key, conditions, new_timestamp)
+					.await?;
+			crate::conditional::insert_committed(garage, dest_object, guard).await?;
+			cleanup.cancel();
 		}
 	}
+
+	if let Some(existing) = existing_object.as_ref() {
+		crate::hash_index::tombstone_object_versions(&ctx, existing).await;
+	}
+	crate::hash_index::index_version(
+		&ctx,
+		dest_info.key,
+		dest_info.uuid,
+		source_version_meta.size,
+		!dest_info.encryption.is_encrypted(),
+		&content_digests,
+	)
+	.await;
 
 	Ok(res)
 }
@@ -431,6 +509,7 @@ async fn handle_copy_reencrypt(
 	source_version_data: &ObjectVersionData,
 	source_encryption: EncryptionParams,
 	checksum_mode: ChecksumMode,
+	conditions: PutOptions,
 ) -> Result<SaveStreamResult, Error> {
 	// basically we will read the source data (decrypt if necessary)
 	// and save that in a new object (encrypt if necessary),
@@ -442,7 +521,7 @@ async fn handle_copy_reencrypt(
 		source_encryption,
 	);
 
-	save_stream(
+	save_stream_with_options(
 		&ctx,
 		dest_info.uuid,
 		dest_info.object_meta,
@@ -450,6 +529,7 @@ async fn handle_copy_reencrypt(
 		source_stream.map_err(|e| Error::from(GarageError::from(e))),
 		&dest_info.key.to_string(),
 		checksum_mode,
+		conditions,
 	)
 	.await
 }
@@ -466,6 +546,7 @@ pub async fn handle_upload_part_copy(
 	let copy_precondition = PreconditionHeaders::parse_copy_source(req)?;
 
 	let dest_upload_id = multipart::decode_upload_id(upload_id)?;
+	let failpoint_scope = format!("{}/{}", ctx.bucket_name, dest_key);
 
 	let dest_key = dest_key.to_string();
 	let (source_object, (dest_object, dest_version, mut dest_mpu)) = futures::try_join!(
@@ -562,24 +643,11 @@ pub async fn handle_upload_part_copy(
 		let (block_begin, block_end) = (current_offset, current_offset + block.size);
 
 		if block_begin < range_end && block_end > range_begin {
-			let subrange_begin = if block_begin < range_begin {
-				Some(range_begin - block_begin)
-			} else {
-				None
-			};
-			let subrange_end = if block_end > range_end {
-				Some(range_end - block_begin)
-			} else {
-				None
-			};
-			let range_to_copy = match (subrange_begin, subrange_end) {
-				(Some(b), Some(e)) => Some(b as usize..e as usize),
-				(None, Some(e)) => Some(0..e as usize),
-				(Some(b), None) => Some(b as usize..block.size as usize),
-				(None, None) => None,
-			};
-
-			blocks_to_copy.push((block.hash, range_to_copy));
+			let slice_start_in_vb = range_begin.saturating_sub(block_begin);
+			let slice_end_in_vb = std::cmp::min(range_end, block_end) - block_begin;
+			let slice_len = slice_end_in_vb - slice_start_in_vb;
+			let phys_offset = block.block_offset.unwrap_or(0) + slice_start_in_vb;
+			blocks_to_copy.push((block.hash, phys_offset, slice_len, block.scheme_id));
 		}
 
 		current_offset = block_end;
@@ -627,144 +695,213 @@ pub async fn handle_upload_part_copy(
 	// in the Garage data store and can be reused as-is instead of having
 	// to save it again. This excludes encrypted source blocks that we had
 	// to decrypt.
-	let garage2 = garage.clone();
 	let order_stream = OrderTag::stream();
-	let source_blocks = stream::iter(blocks_to_copy)
-		.enumerate()
-		.map(|(i, (block_hash, range_to_copy))| {
-			let garage3 = garage2.clone();
-			async move {
-				let stream = source_encryption
-					.get_block(&garage3, &block_hash, Some(order_stream.order(i as u64)))
-					.await?;
-				let data = read_stream_to_end(stream).await?.into_bytes();
-				// For each item, we return a tuple of:
-				// 1. the full data block (decrypted)
-				// 2. an Option<Hash> that indicates the hash of the block in the block store,
-				//    only if it can be re-used as-is in the copied object
-				match range_to_copy {
-					Some(r) => {
-						// If we are taking a subslice of the data, we cannot reuse the block as-is
-						Ok((data.slice(r), None))
-					}
-					None if same_encryption => {
-						// If the data is unencrypted before & after, or if we are using
-						// the same encryption key, we can reuse the stored block, no need
-						// to re-send it to storage nodes.
-						Ok((data, Some(block_hash)))
-					}
-					None => {
-						// If we are decrypting / (re)encrypting with different keys,
-						// we cannot reuse the block as-is
-						Ok((data, None))
-					}
-				}
-			}
-		})
-		.buffered(2)
-		.peekable();
-
-	// The defragmenter is a custom stream (defined below) that concatenates
-	// consecutive block parts when they are too small.
-	// It returns a series of (Vec<u8>, Option<Hash>).
-	// When it is done, it returns an empty vec.
-	// Same as the previous iterator, the Option is Some(_) if and only if
-	// it's an existing block of the Garage data store that can be reused.
-	let mut defragmenter = Defragmenter::new(garage.config.block_size, Box::pin(source_blocks));
-
 	let mut current_offset = 0;
-	let mut next_block = defragmenter.next().await?;
 	let mut blocks_to_dup = dest_version.clone();
 
-	// TODO this could be optimized similarly to read_and_put_blocks
-	// low priority because uploadpartcopy is rarely used
-	loop {
-		let (data, existing_block_hash) = next_block;
-		if data.is_empty() {
-			break;
+	if !source_encryption.is_encrypted() && !dest_encryption.is_encrypted() {
+		// Zero-copy path for unencrypted source & destination:
+		// stream each source block slice to compute MD5/checksums, and reference
+		// the existing physical block slice directly via VersionBlock.block_offset
+		// without re-writing any block data.
+		// Reference the blocks before reading them: once we hold references,
+		// deleting the source cannot free them under our feet
+		let mut source_offset = current_offset;
+		for (block_hash, phys_offset, slice_len, scheme_id) in blocks_to_copy.iter() {
+			blocks_to_dup.blocks.put(
+				VersionBlockKey {
+					part_number,
+					offset: source_offset,
+				},
+				VersionBlock {
+					hash: *block_hash,
+					size: *slice_len,
+					block_offset: Some(*phys_offset).filter(|o| *o != 0),
+					scheme_id: *scheme_id,
+				},
+			);
+			source_offset += *slice_len;
 		}
+		insert_version_and_refs(&garage, &blocks_to_dup).await?;
 
-		let data_len = data.len() as u64;
-
-		let (checksummer_updated, (data_to_upload, final_hash)) =
-			tokio::task::spawn_blocking(move || {
-				checksummer.update(&data[..]);
-
-				let tup = match existing_block_hash {
-					Some(hash) if same_encryption => (None, hash),
-					_ => {
-						let data_enc = dest_encryption.encrypt_block(data)?;
-						let hash = blake2sum(&data_enc);
-						(Some(data_enc), hash)
+		for (i, (block_hash, phys_offset, slice_len, scheme_id)) in
+			blocks_to_copy.iter().enumerate()
+		{
+			let stream = source_encryption
+				.get_block(
+					&garage,
+					block_hash,
+					*scheme_id,
+					Some(order_stream.order(i as u64)),
+				)
+				.await?;
+			let mut sliced = crate::get::slice_block_stream(stream, *phys_offset, *slice_len);
+			while let Some(chunk) = sliced.next().await {
+				let chunk = chunk.map_err(garage_util::error::Error::from)?;
+				checksummer.update(&chunk);
+			}
+			current_offset += *slice_len;
+			garage_util::failpoint::hit("copy_part_after_block", &failpoint_scope).await?;
+		}
+	} else {
+		let garage2 = garage.clone();
+		let source_blocks = stream::iter(blocks_to_copy)
+			.enumerate()
+			.map(|(i, (block_hash, phys_offset, slice_len, scheme_id))| {
+				let garage3 = garage2.clone();
+				async move {
+					let stream = source_encryption
+						.get_block(
+							&garage3,
+							&block_hash,
+							scheme_id,
+							Some(order_stream.order(i as u64)),
+						)
+						.await?;
+					let data = read_stream_to_end(stream).await?.into_bytes();
+					// The block may be a slice of the physical block, including
+					// a prefix of it
+					let end = (phys_offset + slice_len) as usize;
+					if end > data.len() {
+						return Err(garage_util::error::Error::Message(
+							"Source block is shorter than the range it should hold".into(),
+						));
 					}
-				};
-				Ok::<_, Error>((checksummer, tup))
+					let whole = phys_offset == 0 && end == data.len();
+					let hash = Some(block_hash).filter(|_| whole && same_encryption);
+					Ok((data.slice(phys_offset as usize..end), hash))
+				}
 			})
-			.await
-			.unwrap()?;
-		checksummer = checksummer_updated;
+			.buffered(2)
+			.peekable();
 
-		let (version_block_key, version_block) = (
-			VersionBlockKey {
-				part_number,
-				offset: current_offset,
-			},
-			VersionBlock {
-				hash: final_hash,
-				size: data_len,
-			},
-		);
-		current_offset += data_len;
+		let mut defragmenter = Defragmenter::new(garage.config.block_size, Box::pin(source_blocks));
+		let mut next_block = defragmenter.next().await?;
 
-		let next = if let Some(final_data) = data_to_upload {
-			dest_version.blocks.clear();
-			dest_version.blocks.put(version_block_key, version_block);
-			let block_ref = BlockRef {
-				block: final_hash,
-				version: dest_version_id,
-				deleted: false.into(),
+		loop {
+			let (data, existing_block_hash) = next_block;
+			if data.is_empty() {
+				break;
+			}
+
+			let data_len = data.len() as u64;
+
+			let (checksummer_updated, (data_to_upload, final_hash)) =
+				tokio::task::spawn_blocking(move || {
+					checksummer.update(&data[..]);
+
+					let tup = match existing_block_hash {
+						Some(hash) if same_encryption => (None, hash),
+						_ => {
+							let data_enc = dest_encryption.encrypt_block(data)?;
+							let hash = blake2sum(&data_enc);
+							(Some(data_enc), hash)
+						}
+					};
+					Ok::<_, Error>((checksummer, tup))
+				})
+				.await
+				.unwrap()?;
+			checksummer = checksummer_updated;
+
+			// a block written afresh goes to the destination bucket's storage
+			// policy; a reused one keeps the scheme it already has
+			let compression_level = ctx.bucket_params.compression_level();
+			let scheme = match &data_to_upload {
+				Some(_) => crate::put::erasure_scheme_for(&ctx.bucket_params, data_len)?,
+				None => None,
 			};
-			let (_, _, _, next) = futures::try_join!(
-				// Thing 1: if the block is not exactly a block that existed before,
-				// we need to insert that data as a new block.
-				garage.block_manager.rpc_put_block(
-					final_hash,
-					final_data,
-					dest_encryption.is_encrypted(),
-					None
-				),
-				// Thing 2: we need to insert the block in the version
-				garage.version_table.insert(&dest_version),
-				// Thing 3: we need to add a block reference
-				garage.block_ref_table.insert(&block_ref),
-				// Thing 4: we need to read the next block
-				defragmenter.next(),
-			)?;
-			next
-		} else {
-			blocks_to_dup.blocks.put(version_block_key, version_block);
-			defragmenter.next().await?
-		};
-		next_block = next;
+			let (version_block_key, version_block) = (
+				VersionBlockKey {
+					part_number,
+					offset: current_offset,
+				},
+				VersionBlock {
+					hash: final_hash,
+					size: data_len,
+					block_offset: None,
+					scheme_id: scheme.map_or(0, |s| s.id()),
+				},
+			);
+			current_offset += data_len;
+
+			let next = if let (Some(final_data), Some(scheme)) = (&data_to_upload, scheme) {
+				dest_version.blocks.clear();
+				dest_version.blocks.put(version_block_key, version_block);
+				let ec_ref = EcBlockRef {
+					block: final_hash,
+					version: dest_version_id,
+					scheme_id: scheme.id(),
+					deleted: false.into(),
+				};
+				let (_, _, _, next) = futures::try_join!(
+					async {
+						garage
+							.block_manager
+							.rpc_put_ec_block(
+								final_hash,
+								final_data,
+								scheme,
+								dest_encryption.is_encrypted(),
+								compression_level,
+							)
+							.await
+							.map(|_| ())
+					},
+					garage.version_table.insert(&dest_version),
+					garage.ec_block_ref_table.insert(&ec_ref),
+					defragmenter.next(),
+				)?;
+				next
+			} else if let Some(final_data) = data_to_upload {
+				dest_version.blocks.clear();
+				dest_version.blocks.put(version_block_key, version_block);
+				let block_ref = BlockRef {
+					block: final_hash,
+					version: dest_version_id,
+					deleted: false.into(),
+				};
+				let (_, _, _, next) = futures::try_join!(
+					garage.block_manager.rpc_put_block(
+						final_hash,
+						final_data,
+						dest_encryption.is_encrypted(),
+						ctx.bucket_params.compression_level(),
+						None
+					),
+					garage.version_table.insert(&dest_version),
+					garage.block_ref_table.insert(&block_ref),
+					defragmenter.next(),
+				)?;
+				next
+			} else {
+				blocks_to_dup.blocks.put(version_block_key, version_block);
+				defragmenter.next().await?
+			};
+			next_block = next;
+		}
 	}
 
-	assert_eq!(current_offset, source_range.length);
+	if current_offset != source_range.length {
+		return Err(Error::from(garage_util::error::Error::Message(format!(
+			"Copied {} bytes instead of {}",
+			current_offset, source_range.length
+		))));
+	}
 
 	// Put the duplicated blocks into the version & block_refs tables
-	let block_refs_to_put = blocks_to_dup
-		.blocks
-		.items()
-		.iter()
-		.map(|b| BlockRef {
-			block: b.1.hash,
-			version: dest_version_id,
-			deleted: false.into(),
-		})
-		.collect::<Vec<_>>();
-	futures::try_join!(
-		garage.version_table.insert(&blocks_to_dup),
-		garage.block_ref_table.insert_many(&block_refs_to_put[..]),
-	)?;
+	insert_version_and_refs(&garage, &blocks_to_dup).await?;
+
+	// Blocks reused by the re-encrypting path were only referenced just now:
+	// a source that is still there has kept them alive until this point
+	if source_encryption.is_encrypted() || dest_encryption.is_encrypted() {
+		let source_version = garage
+			.version_table
+			.get(&source_object_version.uuid, &EmptyKey)
+			.await?
+			.ok_or(Error::NoSuchKey)?;
+		check_version_not_deleted(&source_version)?;
+	}
 
 	let checksums = checksummer.finalize();
 	let etag = dest_encryption.etag_from_md5(&checksums.md5);
@@ -921,6 +1058,8 @@ pub struct CopyObjectResult {
 	pub checksum_sha1: Option<s3_xml::Value>,
 	#[serde(rename = "ChecksumSHA256", skip_serializing_if = "Option::is_none")]
 	pub checksum_sha256: Option<s3_xml::Value>,
+	#[serde(rename = "ChecksumBLAKE3", skip_serializing_if = "Option::is_none")]
+	pub checksum_blake3: Option<s3_xml::Value>,
 	#[serde(rename = "ChecksumType", skip_serializing_if = "Option::is_none")]
 	pub checksum_type: Option<s3_xml::Value>,
 }
@@ -933,6 +1072,21 @@ pub struct CopyPartResult {
 	pub last_modified: s3_xml::Value,
 	#[serde(rename = "ETag")]
 	pub etag: s3_xml::Value,
+}
+
+async fn insert_version_and_refs(garage: &Arc<Garage>, version: &Version) -> Result<(), Error> {
+	let (block_refs, ec_refs) = garage_model::s3::ec_block_ref_table::split_refs(
+		version.uuid,
+		version.blocks.items().iter().map(|b| &b.1),
+		false,
+	);
+	// The version first, so that references never point to a missing one
+	garage.version_table.insert(version).await?;
+	garage.block_ref_table.insert_many(&block_refs[..]).await?;
+	if !ec_refs.is_empty() {
+		garage.ec_block_ref_table.insert_many(&ec_refs[..]).await?;
+	}
+	Ok(())
 }
 
 #[cfg(test)]
@@ -950,6 +1104,7 @@ mod tests {
 			checksum_crc64nvme: None,
 			checksum_sha1: None,
 			checksum_sha256: None,
+			checksum_blake3: None,
 			checksum_type: None,
 		};
 		assert_eq!(

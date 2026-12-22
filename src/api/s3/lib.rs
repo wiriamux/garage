@@ -5,10 +5,14 @@ pub mod api_server;
 pub mod error;
 
 mod bucket;
+pub mod chunker;
+mod conditional;
 mod copy;
 pub mod cors;
 mod delete;
+mod extents;
 pub mod get;
+mod hash_index;
 mod lifecycle;
 mod list;
 mod multipart;

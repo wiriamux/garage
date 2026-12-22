@@ -122,6 +122,8 @@ fn test_suite(db: Db) {
 		Ok(())
 	})
 	.unwrap();
+
+	db.sync_checkpoint().unwrap();
 }
 
 #[test]
@@ -147,7 +149,7 @@ fn test_sqlite_db() {
 	use crate::sqlite_adapter::SqliteDb;
 
 	let manager = r2d2_sqlite::SqliteConnectionManager::memory();
-	let db = SqliteDb::open(manager, false).unwrap();
+	let db = SqliteDb::open(manager, crate::open::FsyncMode::Off).unwrap();
 	test_suite(db);
 }
 
@@ -159,6 +161,60 @@ fn test_fjall_db() {
 	let path = mktemp::Temp::new_dir().unwrap();
 	let config = fjall::Config::new(path).temporary(true);
 	let keyspace = config.open_transactional().unwrap();
-	let db = FjallDb::init(keyspace);
+	let db = FjallDb::init(keyspace, crate::open::FsyncMode::Off);
 	test_suite(db);
+}
+
+#[test]
+#[cfg(all(feature = "acid-wal", feature = "sqlite"))]
+fn test_wal_db_sqlite() {
+	use crate::sqlite_adapter::SqliteDb;
+	use crate::wal_adapter::WalDb;
+	use garage_wal::{Wal, WalOptions};
+
+	let wal_dir = mktemp::Temp::new_dir().unwrap();
+	let db_dir = mktemp::Temp::new_dir().unwrap();
+	let db_path = db_dir.as_path().join("db.sqlite");
+
+	let (wal, _) = Wal::open_and_recover(wal_dir.as_path(), WalOptions::default()).unwrap();
+	let manager = r2d2_sqlite::SqliteConnectionManager::file(&db_path);
+	let inner = SqliteDb::open(manager, crate::open::FsyncMode::Off).unwrap();
+	let wal_db = WalDb::new(inner, wal).unwrap();
+	test_suite(wal_db);
+}
+
+#[test]
+#[cfg(all(feature = "acid-wal", feature = "sqlite"))]
+fn test_wal_db_snapshot_consistency() {
+	use crate::sqlite_adapter::SqliteDb;
+	use crate::wal_adapter::WalDb;
+	use garage_wal::{Wal, WalOptions};
+
+	let wal_dir = mktemp::Temp::new_dir().unwrap();
+	let db_dir = mktemp::Temp::new_dir().unwrap();
+	let snap_dir = mktemp::Temp::new_dir().unwrap();
+	let db_path = db_dir.as_path().join("db.sqlite");
+
+	let (wal, _) = Wal::open_and_recover(wal_dir.as_path(), WalOptions::default()).unwrap();
+	let manager = r2d2_sqlite::SqliteConnectionManager::file(&db_path);
+	let inner = SqliteDb::open(manager, crate::open::FsyncMode::Off).unwrap();
+	let wal_db = WalDb::new(inner, wal).unwrap();
+
+	let tree = wal_db.open_tree("snap_tree").unwrap();
+	wal_db
+		.transaction::<_, (), _>(|tx| {
+			tx.insert(&tree, b"k1", b"v1")?;
+			tx.insert(&tree, b"k2", b"v2")?;
+			Ok(())
+		})
+		.unwrap();
+
+	wal_db.snapshot(snap_dir.as_path()).unwrap();
+
+	let snap_sqlite = crate::open::Engine::Sqlite.db_path(snap_dir.as_path());
+	let snap_mgr = r2d2_sqlite::SqliteConnectionManager::file(&snap_sqlite);
+	let snap_db = SqliteDb::open(snap_mgr, crate::open::FsyncMode::Off).unwrap();
+	let snap_tree = snap_db.open_tree("snap_tree").unwrap();
+	assert_eq!(snap_tree.get(b"k1").unwrap().unwrap(), b"v1");
+	assert_eq!(snap_tree.get(b"k2").unwrap().unwrap(), b"v2");
 }

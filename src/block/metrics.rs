@@ -30,6 +30,10 @@ pub struct BlockManagerMetrics {
 	pub(crate) delete_counter: Counter<u64>,
 
 	pub(crate) corruption_counter: Counter<u64>,
+
+	pub(crate) _ec_shards_missing: ObservableGauge<u64>,
+	pub(crate) ec_degraded_writes: Counter<u64>,
+	pub(crate) ec_shards_rebuilt: Counter<u64>,
 }
 
 impl BlockManagerMetrics {
@@ -38,6 +42,7 @@ impl BlockManagerMetrics {
 		rc_tree: db::Tree,
 		resync_queue: Arc<std::sync::Mutex<IndexedQueue>>,
 		buffer_semaphore: Arc<Semaphore>,
+		ec_shards_missing: Arc<std::sync::atomic::AtomicU64>,
 	) -> Self {
 		let meter = global::meter("garage_model/block");
 		Self {
@@ -139,6 +144,29 @@ impl BlockManagerMetrics {
 			corruption_counter: meter
 				.u64_counter("block.corruption_counter")
 				.with_description("Data corruptions detected on block reads")
+				.build(),
+
+			_ec_shards_missing: meter
+				.u64_observable_gauge("block.ec_shards_missing")
+				.with_description(
+					"Erasure coded shards this node should hold and could not rebuild at the last repair pass (blocks under-protected until they are)",
+				)
+				.with_callback(move |observer| {
+					observer.observe(
+						ec_shards_missing.load(std::sync::atomic::Ordering::Relaxed),
+						&[],
+					);
+				})
+				.build(),
+			ec_degraded_writes: meter
+				.u64_counter("block.ec_degraded_writes")
+				.with_description(
+					"Erasure coded blocks acknowledged with a shard missing (ec_degraded_ack); each leaves the block under-protected until the shard is rebuilt",
+				)
+				.build(),
+			ec_shards_rebuilt: meter
+				.u64_counter("block.ec_shards_rebuilt")
+				.with_description("Erasure coded shards rebuilt by the repair worker")
 				.build(),
 		}
 	}

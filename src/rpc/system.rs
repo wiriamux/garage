@@ -46,7 +46,10 @@ const STATUS_EXCHANGE_INTERVAL: Duration = Duration::from_secs(10);
 /// Version tag used for version check upon Netapp connection.
 /// Cluster nodes with different version tags are deemed
 /// incompatible and will refuse to connect.
-pub const GARAGE_VERSION_TAG: u64 = 0x6761726167650020; // garage 0x0020 (2.0)
+// Fork protocol: not the upstream tag (0x6761726167650020), so that nodes of
+// this fork and of upstream (or of earlier builds of this fork) refuse to peer
+// instead of exchanging records one side cannot represent.
+pub const GARAGE_VERSION_TAG: u64 = 0x676172616765f001; // garage 0x0020 (2.0)
 
 /// RPC endpoint used for calls related to membership
 pub const SYSTEM_RPC_PATH: &str = "garage_rpc/system.rs/SystemRpc";
@@ -116,6 +119,7 @@ pub struct System {
 	metrics: ArcSwapOption<SystemMetrics>,
 
 	resync_queue_len_getter: ArcSwapOption<Box<dyn Fn() -> Option<u64> + Send + Sync>>,
+	ec_shards_missing_getter: ArcSwapOption<Box<dyn Fn() -> Option<u64> + Send + Sync>>,
 
 	pub(crate) replication_factor: ReplicationFactor,
 
@@ -149,6 +153,46 @@ pub struct NodeStatus {
 	/// Approximate length of the block resync queue on this node
 	#[serde(default)]
 	pub resync_queue_len: Option<u64>,
+
+	/// Erasure coded shards which this node should hold and could not
+	/// rebuild at its last repair pass: blocks under-protected until they are
+	#[serde(default)]
+	pub ec_shards_missing: Option<u64>,
+
+	/// Highest erasure coding shard format which this node stores and serves
+	/// (0: none). Nodes of earlier builds do not send it, which reads as 0.
+	#[serde(default)]
+	pub ec_format: u8,
+}
+
+/// The erasure coding shard format which this build stores and serves.
+///
+/// A node must never announce a capability which it does not have, because
+/// the cluster trusts it when deciding whether a bucket may use erasure
+/// coding (`docs/adr/ADR-003-erasure-coding.md`, section 9). Format 1 is the
+/// shard file and the shard RPCs of `garage_block` (`ec_shards`, `ec_rpc`):
+/// a node which announces it stores, serves, and checks shards. That the S3
+/// layer can write them is a separate matter, gated by the bucket policy.
+pub const EC_FORMAT_SUPPORTED: u8 = 1;
+
+/// Nodes of `layout_nodes` which do not announce at least erasure coding
+/// format `needed`: those which never reported, and those which report less.
+/// Erasure coding may only be used when this is empty.
+pub fn nodes_without_ec(
+	layout_nodes: &[Uuid],
+	statuses: &HashMap<Uuid, (u64, NodeStatus)>,
+	needed: u8,
+) -> Vec<Uuid> {
+	layout_nodes
+		.iter()
+		.filter(|id| {
+			needed > 0
+				&& statuses
+					.get(id)
+					.is_none_or(|(_, status)| status.ec_format < needed)
+		})
+		.copied()
+		.collect()
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -237,6 +281,7 @@ pub fn gen_node_key(metadata_dir: &Path) -> Result<NodeKey, Error> {
 			perm.set_mode(0o600);
 			std::fs::set_permissions(key_file.as_path(), perm)?;
 			f.write_all(&key[..])?;
+			f.sync_all()?;
 		}
 
 		{
@@ -244,7 +289,9 @@ pub fn gen_node_key(metadata_dir: &Path) -> Result<NodeKey, Error> {
 			pubkey_file.push("node_key.pub");
 			let mut f2 = std::fs::File::create(pubkey_file.as_path())?;
 			f2.write_all(&pubkey[..])?;
+			f2.sync_all()?;
 		}
+		std::fs::File::open(metadata_dir)?.sync_all()?;
 
 		Ok(key)
 	}
@@ -338,6 +385,7 @@ impl System {
 			layout_manager,
 			metrics: ArcSwapOption::new(None),
 			resync_queue_len_getter: ArcSwapOption::empty(),
+			ec_shards_missing_getter: ArcSwapOption::empty(),
 
 			metadata_dir: config.metadata_dir.clone(),
 			data_dir: config.data_dir.clone(),
@@ -369,6 +417,7 @@ impl System {
 		// Break reference cycles
 		self.metrics.store(None);
 		self.resync_queue_len_getter.store(None);
+		self.ec_shards_missing_getter.store(None);
 	}
 
 	// ---- Public utilities / accessors ----
@@ -389,12 +438,49 @@ impl System {
 		self.local_status.read().unwrap().clone()
 	}
 
+	/// Whether every node of the current layout announces erasure coding
+	/// format `needed`. `Err` lists the nodes which do not (or have not
+	/// reported yet).
+	pub fn check_ec_capability(&self, needed: u8) -> Result<(), Vec<Uuid>> {
+		// The guard of the layout is dropped before any other lock is taken:
+		// `update_local_status` holds the lock of the local status while it
+		// waits for the layout, and a layout update waits for every reader of
+		// it, so holding the layout while waiting for the local status closes
+		// a cycle of three which stops the node
+		// (`docs/CODE_INCOMPLETE.md`, found in a test run).
+		let mut nodes = {
+			let layout = self.layout_manager.layout();
+			// every node which may hold data of any live layout version
+			match layout.all_nodes() {
+				Ok(nodes) => nodes.to_vec(),
+				// no layout applied yet: nothing can hold shards
+				Err(_) => return Err(vec![self.id]),
+			}
+		};
+		// this node knows its own status without waiting for a gossip round
+		let mut statuses = self.node_status.read().unwrap().clone();
+		statuses.insert(self.id, (now_msec(), self.local_status()));
+		nodes.sort();
+		nodes.dedup();
+		let missing = nodes_without_ec(&nodes, &statuses, needed);
+		if missing.is_empty() {
+			Ok(())
+		} else {
+			Err(missing)
+		}
+	}
+
 	/// Register a getter function used to fill in `NodeStatus::resync_queue_len`
 	/// on every gossip tick. `System` lives in a crate that cannot depend on
 	/// `garage_block`, so the actual block resync queue is read through this
 	/// late-bound closure instead of a direct reference.
 	pub fn set_resync_queue_len_getter(&self, getter: Box<dyn Fn() -> Option<u64> + Send + Sync>) {
 		self.resync_queue_len_getter.store(Some(Arc::new(getter)));
+	}
+
+	/// Like `set_resync_queue_len_getter`, for `NodeStatus::ec_shards_missing`
+	pub fn set_ec_shards_missing_getter(&self, getter: Box<dyn Fn() -> Option<u64> + Send + Sync>) {
+		self.ec_shards_missing_getter.store(Some(Arc::new(getter)));
 	}
 
 	// ---- Administrative operations (directly available and
@@ -597,11 +683,16 @@ impl System {
 	}
 
 	fn update_local_status(&self) {
+		// the layout is read before the local status is locked, never while
+		let layout_digest = self.layout_manager.layout().digest();
 		let mut local_status = self.local_status.write().unwrap();
-		local_status.layout_digest = self.layout_manager.layout().digest();
+		local_status.layout_digest = layout_digest;
 		local_status.update_disk_usage(&self.metadata_dir, &self.data_dir);
 		if let Some(get_queue_len) = &*self.resync_queue_len_getter.load() {
 			local_status.resync_queue_len = get_queue_len();
+		}
+		if let Some(get_missing) = &*self.ec_shards_missing_getter.load() {
+			local_status.ec_shards_missing = get_missing();
 		}
 	}
 
@@ -876,6 +967,8 @@ impl NodeStatus {
 			meta_disk_avail: None,
 			data_disk_avail: None,
 			resync_queue_len: None,
+			ec_shards_missing: None,
+			ec_format: EC_FORMAT_SUPPORTED,
 		}
 	}
 
@@ -888,6 +981,8 @@ impl NodeStatus {
 			meta_disk_avail: None,
 			data_disk_avail: None,
 			resync_queue_len: None,
+			ec_shards_missing: None,
+			ec_format: 0,
 		}
 	}
 
@@ -1051,4 +1146,64 @@ fn connect_error_message(
 	e: garage_net::error::Error,
 ) -> String {
 	format!("Error establishing RPC connection to remote node: {}@{}.\nThis can happen if the remote node is not reachable on the network, but also if the two nodes are not configured with the same rpc_secret.\n{}", hex::encode(pubkey), addr, e)
+}
+
+#[cfg(test)]
+mod ec_capability_tests {
+	use super::*;
+
+	fn status(ec_format: u8) -> (u64, NodeStatus) {
+		let mut s = NodeStatus::unknown();
+		s.ec_format = ec_format;
+		(0, s)
+	}
+
+	fn id(n: u8) -> Uuid {
+		Uuid::from([n; 32])
+	}
+
+	#[test]
+	fn a_node_must_announce_the_format_for_erasure_coding_to_be_allowed() {
+		let nodes = [id(1), id(2), id(3)];
+		let mut statuses = HashMap::new();
+		statuses.insert(id(1), status(1));
+		statuses.insert(id(2), status(1));
+		// a node which has not reported yet counts as not capable
+		assert_eq!(nodes_without_ec(&nodes, &statuses, 1), vec![id(3)]);
+		// an old node which reports nothing about it reads as 0
+		statuses.insert(id(3), status(0));
+		assert_eq!(nodes_without_ec(&nodes, &statuses, 1), vec![id(3)]);
+		statuses.insert(id(3), status(1));
+		assert!(nodes_without_ec(&nodes, &statuses, 1).is_empty());
+		// a newer format is not met by a node which reads an older one
+		assert_eq!(nodes_without_ec(&nodes, &statuses, 2).len(), 3);
+		// no erasure coding needed: nobody is missing
+		assert!(nodes_without_ec(&nodes, &HashMap::new(), 0).is_empty());
+	}
+
+	#[test]
+	fn this_build_announces_the_format_it_serves_and_an_unknown_node_none() {
+		assert_eq!(EC_FORMAT_SUPPORTED, 1);
+		assert_eq!(NodeStatus::unknown().ec_format, 0);
+	}
+
+	#[test]
+	fn a_status_from_an_earlier_build_decodes_as_not_capable() {
+		#[derive(Serialize)]
+		struct OldStatus {
+			hostname: Option<String>,
+			garage_version: Option<String>,
+			replication_factor: usize,
+			layout_digest: RpcLayoutDigest,
+		}
+		let old = OldStatus {
+			hostname: None,
+			garage_version: None,
+			replication_factor: 3,
+			layout_digest: Default::default(),
+		};
+		let bytes = garage_util::encode::nonversioned_encode(&old).unwrap();
+		let new: NodeStatus = garage_util::encode::nonversioned_decode(&bytes).unwrap();
+		assert_eq!(new.ec_format, 0);
+	}
 }

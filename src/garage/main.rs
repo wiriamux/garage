@@ -165,8 +165,9 @@ async fn run(opt: Opt) -> Result<(), Error> {
 			cli::local::repair::offline_repair(opt.config_file, opt.secrets, repair_opt).await
 		}
 		Command::ConvertDb(conv_opt) => {
-			cli::local::convert_db::do_conversion(conv_opt).map_err(From::from)
+			cli::local::convert_db::do_conversion(conv_opt, opt.config_file).map_err(From::from)
 		}
+		Command::Wal(wal_op) => cli::local::wal::run(opt.config_file, wal_op),
 		Command::Node(NodeOperation::NodeId(node_id_opt)) => {
 			cli::local::init::node_id_command(opt.config_file, node_id_opt.quiet)
 		}

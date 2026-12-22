@@ -61,9 +61,17 @@ impl std::str::FromStr for Engine {
 	}
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum FsyncMode {
+	#[default]
+	Off,
+	Normal,
+	Full,
+}
+
 #[derive(Default)]
 pub struct OpenOpt {
-	pub fsync: bool,
+	pub fsync: FsyncMode,
 	pub lmdb_map_size: Option<usize>,
 	pub fjall_block_cache_size: Option<usize>,
 }

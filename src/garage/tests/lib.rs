@@ -11,6 +11,17 @@ mod k2v;
 #[cfg(feature = "k2v")]
 mod k2v_client;
 
+#[cfg(all(feature = "acid-wal", feature = "sqlite"))]
+mod combined_soak;
+#[cfg(all(feature = "acid-wal", feature = "sqlite", target_os = "linux"))]
+mod powerloss;
+#[cfg(feature = "sqlite")]
+mod wal_common;
+#[cfg(all(feature = "acid-wal", feature = "sqlite"))]
+mod wal_crash;
+#[cfg(feature = "sqlite")]
+mod wal_faults;
+
 use http_body_util::BodyExt;
 use hyper::{body::Body, Response};
 

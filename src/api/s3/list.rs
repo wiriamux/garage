@@ -398,6 +398,12 @@ pub async fn handle_list_parts(
 						}
 						_ => None,
 					},
+					checksum_blake3: match &checksum {
+						Some(ChecksumValue::Blake3(x)) => {
+							Some(s3_xml::Value(BASE64_STANDARD.encode(x)))
+						}
+						_ => None,
+					},
 				}
 			})
 			.collect(),
@@ -1046,6 +1052,8 @@ mod tests {
 						headers: vec![],
 						checksum: None,
 						checksum_type: None,
+						extra_checksums: vec![],
+						content_digests: vec![],
 					},
 				},
 				checksum_algorithm: None,

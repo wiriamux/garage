@@ -121,6 +121,8 @@ pub struct CompleteMultipartUploadResult {
 	pub checksum_sha1: Option<Value>,
 	#[serde(rename = "ChecksumSHA256", skip_serializing_if = "Option::is_none")]
 	pub checksum_sha256: Option<Value>,
+	#[serde(rename = "ChecksumBLAKE3", skip_serializing_if = "Option::is_none")]
+	pub checksum_blake3: Option<Value>,
 	#[serde(rename = "ChecksumType", skip_serializing_if = "Option::is_none")]
 	pub checksum_type: Option<Value>,
 }
@@ -199,6 +201,8 @@ pub struct PartItem {
 	pub checksum_sha1: Option<Value>,
 	#[serde(rename = "ChecksumSHA256", skip_serializing_if = "Option::is_none")]
 	pub checksum_sha256: Option<Value>,
+	#[serde(rename = "ChecksumBLAKE3", skip_serializing_if = "Option::is_none")]
+	pub checksum_blake3: Option<Value>,
 }
 
 #[derive(Debug, Serialize, PartialEq, Eq)]
@@ -588,6 +592,7 @@ mod tests {
 			checksum_crc64nvme: None,
 			checksum_sha1: Some(Value("ZJAnHyG8PeKz9tI8UTcHrJos39A=".into())),
 			checksum_sha256: None,
+			checksum_blake3: None,
 			checksum_type: Some(Value(COMPOSITE.into())),
 		};
 		assert_eq!(
@@ -878,6 +883,7 @@ mod tests {
 						"5RQ3A5uk0w7ojNjvegohch4JRBBGN/cLhsNrPzfv/hA=".into(),
 					)),
 					checksum_sha1: None,
+					checksum_blake3: None,
 				},
 				PartItem {
 					etag: Value("\"aaaa18db4cc2f85cedef654fccc4a4x8\"".to_string()),
@@ -889,6 +895,7 @@ mod tests {
 					checksum_crc32: Some(Value("ZJAnHyG8=".into())),
 					checksum_crc64nvme: None,
 					checksum_sha1: None,
+					checksum_blake3: None,
 				},
 			],
 			initiator: Initiator {

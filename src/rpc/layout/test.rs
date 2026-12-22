@@ -2,6 +2,7 @@ use std::cmp::min;
 use std::collections::HashMap;
 
 use garage_util::crdt::Crdt;
+use garage_util::data::Hash;
 
 use crate::layout::*;
 use crate::replication_mode::ReplicationFactor;
@@ -110,9 +111,9 @@ fn update_layout(
 		);
 		staging.roles.merge(&update);
 	}
-	staging.parameters.update(LayoutParameters {
-		zone_redundancy: ZoneRedundancy::AtLeast(zone_redundancy),
-	});
+	let mut parameters = *staging.parameters.get();
+	parameters.zone_redundancy = ZoneRedundancy::AtLeast(zone_redundancy);
+	staging.parameters.update(parameters);
 }
 
 #[test]
@@ -154,4 +155,201 @@ fn test_assignment() {
 	show_stat(&stat);
 	assert_eq!(cl.check(), Ok(()));
 	assert!(check_against_naive(cl.current()));
+}
+
+fn layout_with_nodes(
+	caps: &[u64],
+	zones: &[&'static str],
+	rf: usize,
+	redundancy: usize,
+) -> LayoutHistory {
+	let mut cl = LayoutHistory::new(ReplicationFactor::new(rf).unwrap());
+	update_layout(&mut cl, caps, zones, redundancy);
+	let v = cl.current().version;
+	let (cl, _) = cl.apply_staged_changes(v + 1).unwrap();
+	cl
+}
+
+/// Ask for erasure coding in the staged parameters and apply them
+fn enable_ec(mut cl: LayoutHistory, data: u8, parity: u8) -> LayoutHistory {
+	let staging = cl.staging.get_mut();
+	let mut parameters = *staging.parameters.get();
+	parameters.ec_data_shards = data;
+	parameters.ec_parity_shards = parity;
+	staging.parameters.update(parameters);
+	let v = cl.current().version;
+	cl.apply_staged_changes(v + 1).unwrap().0
+}
+
+#[test]
+fn a_layout_without_erasure_coding_has_no_slots() {
+	let cl = layout_with_nodes(&[1000; 3], &["A", "B", "C"], 3, 3);
+	let v = cl.current();
+	assert!(!v.has_ec());
+	assert!(v.ec_slots.is_empty());
+	assert!(v.ec_nodes_of(&Hash::from([9u8; 32])).is_none());
+	assert_eq!(cl.check(), Ok(()));
+}
+
+#[test]
+fn slots_name_distinct_nodes_and_at_most_m_in_a_zone() {
+	let zones = ["A", "A", "B", "B", "C", "C"];
+	let mut cl = layout_with_nodes(&[1000; 6], &zones, 3, 3);
+	cl.versions.last_mut().unwrap().set_ec(4, 2).unwrap();
+	assert_eq!(cl.check(), Ok(()));
+	let v = cl.current();
+	for seed in 0..=255u8 {
+		let hash = Hash::from([seed; 32]);
+		let nodes = v.ec_nodes_of(&hash).unwrap();
+		assert_eq!(nodes.len(), 6);
+		let mut sorted = nodes.clone();
+		sorted.sort();
+		sorted.dedup();
+		assert_eq!(sorted.len(), 6, "a node holds two shards of one block");
+		for z in ["A", "B", "C"] {
+			let n = nodes
+				.iter()
+				.filter(|n| v.get_node_zone(n) == Some(z))
+				.count();
+			assert!(n <= 2, "zone {} holds {} of the 6 shards", z, n);
+		}
+	}
+}
+
+#[test]
+fn a_cluster_too_small_for_the_stripe_is_refused_and_unchanged() {
+	let mut cl = layout_with_nodes(&[1000; 3], &["A", "B", "C"], 3, 3);
+	let before = cl.current().clone();
+	assert!(cl.versions.last_mut().unwrap().set_ec(4, 2).is_err());
+	assert_eq!(cl.current(), &before);
+}
+
+#[test]
+fn a_change_of_nodes_keeps_the_slots_valid_and_moves_few() {
+	let zones = ["A", "A", "B", "B", "C", "C", "A", "B"];
+	let cl = layout_with_nodes(&[1000; 6], &zones[..6], 3, 3);
+	let mut cl = enable_ec(cl, 4, 2);
+	let before = cl.current().clone();
+
+	// two more nodes join
+	update_layout(&mut cl, &[1000; 8], &zones, 3);
+	let v = cl.current().version;
+	let (cl, _) = cl.apply_staged_changes(v + 1).unwrap();
+	assert_eq!(cl.check(), Ok(()));
+	let after = cl.current();
+	assert!(after.has_ec());
+
+	let mut moved = 0;
+	let mut total = 0;
+	for seed in 0..=255u8 {
+		let hash = Hash::from([seed; 32]);
+		let (a, b) = (
+			before.ec_nodes_of(&hash).unwrap(),
+			after.ec_nodes_of(&hash).unwrap(),
+		);
+		for (x, y) in a.iter().zip(b.iter()) {
+			total += 1;
+			moved += (x != y) as usize;
+		}
+	}
+	// the new nodes take their share, but most shards stay where they were
+	assert!(moved * 2 < total, "{} of {} shards moved", moved, total);
+}
+
+#[test]
+fn a_layout_saved_before_the_slots_existed_still_decodes() {
+	// the fields with their defaults: a version as an older build wrote it
+	let cl = layout_with_nodes(&[1000; 3], &["A", "B", "C"], 3, 3);
+	let mut v = cl.current().clone();
+	let with = garage_util::encode::nonversioned_encode(&v).unwrap();
+	let back: LayoutVersion = garage_util::encode::nonversioned_decode(&with).unwrap();
+	assert_eq!(back, v);
+
+	// an older build's encoding has no `ec_*` keys at all
+	#[derive(serde::Serialize)]
+	struct OldVersion<'a> {
+		version: u64,
+		roles: &'a garage_util::crdt::LwwMap<garage_util::data::Uuid, NodeRoleV>,
+		parameters: &'a LayoutParameters,
+		replication_factor: usize,
+		partition_size: u64,
+		node_id_vec: &'a Vec<garage_util::data::Uuid>,
+		nongateway_node_count: usize,
+		#[serde(with = "serde_bytes")]
+		ring_assignment_data: &'a Vec<u8>,
+	}
+	let old = OldVersion {
+		version: v.version,
+		roles: &v.roles,
+		parameters: &v.parameters,
+		replication_factor: v.replication_factor,
+		partition_size: v.partition_size,
+		node_id_vec: &v.node_id_vec,
+		nongateway_node_count: v.nongateway_node_count,
+		ring_assignment_data: &v.ring_assignment_data,
+	};
+	let bytes = garage_util::encode::nonversioned_encode(&old).unwrap();
+	let decoded: LayoutVersion = garage_util::encode::nonversioned_decode(&bytes).unwrap();
+	assert!(!decoded.has_ec());
+	v.ec_slots.clear();
+	assert_eq!(decoded, v);
+}
+
+#[test]
+fn a_node_leaving_gives_its_slots_to_others_and_the_layout_stays_valid() {
+	let zones = ["A", "A", "B", "B", "C", "C", "A", "B"];
+	let cl = layout_with_nodes(&[1000; 8], &zones, 3, 3);
+	let mut cl = enable_ec(cl, 4, 2);
+	let gone: garage_util::data::Uuid = [3u8; 32].into();
+	let before = cl.current().clone();
+
+	let staging = cl.staging.get_mut();
+	let update = staging.roles.update_mutator(gone, NodeRoleV(None));
+	staging.roles.merge(&update);
+	let v = cl.current().version;
+	let (cl, _) = cl.apply_staged_changes(v + 1).unwrap();
+	assert_eq!(cl.check(), Ok(()));
+	let after = cl.current();
+	let (mut kept, mut unaffected) = (0, 0);
+	for seed in 0..=255u8 {
+		let nodes = after.ec_nodes_of(&Hash::from([seed; 32])).unwrap();
+		assert!(!nodes.contains(&gone), "a departed node still owns a slot");
+		let old = before.ec_nodes_of(&Hash::from([seed; 32])).unwrap();
+		for (a, b) in old.iter().zip(nodes.iter()) {
+			if *a != gone {
+				unaffected += 1;
+				kept += (a == b) as usize;
+			}
+		}
+	}
+	// the slots of the others mostly stay: only what the rules force moves
+	assert!(
+		kept * 10 >= unaffected * 7,
+		"only {} of {} other slots kept their node",
+		kept,
+		unaffected
+	);
+}
+
+#[test]
+fn the_staged_parameters_turn_erasure_coding_on_and_off() {
+	let cl = layout_with_nodes(&[1000; 6], &["A", "A", "B", "B", "C", "C"], 3, 3);
+	assert!(!cl.current().has_ec());
+	let cl = enable_ec(cl, 4, 2);
+	assert!(cl.current().has_ec());
+	assert_eq!(cl.check(), Ok(()));
+	// a cluster which cannot hold the stripes cannot apply the parameters
+	let mut small = layout_with_nodes(&[1000; 3], &["A", "B", "C"], 3, 3);
+	let staging = small.staging.get_mut();
+	let mut p = *staging.parameters.get();
+	p.ec_data_shards = 4;
+	p.ec_parity_shards = 2;
+	staging.parameters.update(p);
+	let v = small.current().version;
+	assert!(small.apply_staged_changes(v + 1).is_err());
+	// and asking for none removes the slots
+	let off = enable_ec(cl, 0, 0);
+	assert!(!off.current().has_ec());
+	assert!(off.current().ec_slots.is_empty());
+	assert_eq!(off.check(), Ok(()));
 }

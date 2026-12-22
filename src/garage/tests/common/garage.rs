@@ -48,11 +48,31 @@ impl Instance {
 			.ok()
 			.unwrap_or_else(|| "lmdb".into());
 
+		let metadata_fsync_line = match env::var("GARAGE_TEST_INTEGRATION_METADATA_FSYNC").ok() {
+			Some(mode) => format!("metadata_fsync = \"{}\"\ndata_fsync = true\n", mode),
+			None => String::new(),
+		};
+
+		let wal_section = match env::var("GARAGE_TEST_INTEGRATION_WAL").ok().as_deref() {
+			Some("true") | Some("1") => concat!(
+				"\n[wal]\n",
+				"enabled = true\n",
+				"inline_block_max = 65536\n",
+				"segment_size = \"4 MiB\"\n",
+				"checkpoint_size = \"8 MiB\"\n",
+				"checkpoint_interval_secs = 5\n",
+				"group_commit_max_delay_ms = 1\n",
+				"underlying_db_sync = \"normal\"\n",
+			),
+			_ => "",
+		};
+
 		// Clean test runtime directory
 		if path.exists() {
 			fs::remove_dir_all(&path).expect("Could not clean test runtime directory");
 		}
 		fs::create_dir(&path).expect("Could not create test runtime directory");
+		fs::create_dir(path.join("failpoints")).expect("Could not create failpoint directory");
 
 		let admin_token = hex::encode(&rand::rng().random::<[u8; 16]>()[..]);
 
@@ -61,7 +81,7 @@ impl Instance {
 metadata_dir = "{path}/meta"
 data_dir = "{path}/data"
 db_engine = "{db_engine}"
-
+{metadata_fsync_line}
 replication_factor = 1
 
 rpc_bind_addr = "127.0.0.1:{rpc_port}"
@@ -88,8 +108,10 @@ index = "index.html"
 [admin]
 api_bind_addr = "127.0.0.1:{admin_port}"
 admin_token = "{admin_token}"
-"#,
+{wal_section}"#,
 			path = path.display(),
+			metadata_fsync_line = metadata_fsync_line,
+			wal_section = wal_section,
 			secret = GARAGE_TEST_SECRET,
 			region = super::REGION,
 			s3_port = port,
@@ -110,6 +132,7 @@ admin_token = "{admin_token}"
 			.arg("server")
 			.stdout(stdout)
 			.stderr(stderr)
+			.env("GARAGE_FAILPOINT_DIR", path.join("failpoints"))
 			.env(
 				"RUST_LOG",
 				"garage=debug,garage_api_common=trace,garage_api_s3=trace",
@@ -143,9 +166,8 @@ admin_token = "{admin_token}"
 			let termination = self
 				.command()
 				.args(["status"])
-				.quiet()
-				.status()
-				.expect("Unable to run command");
+				.timed_output("Unable to run command")
+				.status;
 			if termination.success() {
 				break;
 			}

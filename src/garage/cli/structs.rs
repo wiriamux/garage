@@ -67,6 +67,10 @@ pub enum Command {
 	#[structopt(name = "convert-db", version = garage_version())]
 	ConvertDb(convert_db::ConvertDbOpt),
 
+	/// Offline operations on the write-ahead log of this node
+	#[structopt(name = "wal", version = garage_version())]
+	Wal(WalOperation),
+
 	/// Output openapi JSON schema for admin api
 	#[structopt(name = "admin-api-schema", version = garage_version(), setting(structopt::clap::AppSettings::Hidden))]
 	AdminApiSchema,
@@ -225,6 +229,16 @@ pub struct ConfigLayoutOpt {
 	/// Zone redundancy parameter ('none'/'max' or integer)
 	#[structopt(short = "r", long = "redundancy")]
 	pub(crate) redundancy: Option<String>,
+
+	/// Erasure coding shards of a stripe, as `DATA+PARITY` (for example `4+2`):
+	/// the cluster then computes which node holds which shard. Needs at least
+	/// DATA+PARITY storage nodes in enough zones, and every node upgraded.
+	#[structopt(long = "erasure-coding")]
+	pub(crate) erasure_coding: Option<String>,
+
+	/// Turn the layout's erasure coding off for the next version
+	#[structopt(long = "no-erasure-coding", conflicts_with = "erasure_coding")]
+	pub(crate) no_erasure_coding: bool,
 }
 
 #[derive(StructOpt, Debug)]
@@ -299,6 +313,10 @@ pub enum BucketOperation {
 	/// Set the quotas for this bucket
 	#[structopt(name = "set-quotas", version = garage_version())]
 	SetQuotas(SetQuotasOpt),
+
+	/// Set the checksum, hash index, compression and chunking settings
+	#[structopt(name = "set-storage", version = garage_version())]
+	SetStorage(SetStorageOpt),
 
 	/// Clean up (abort) old incomplete multipart uploads
 	#[structopt(name = "cleanup-incomplete-uploads", version = garage_version())]
@@ -391,6 +409,40 @@ pub struct PermBucketOpt {
 
 	/// Bucket name
 	pub bucket: String,
+}
+
+#[derive(StructOpt, Debug)]
+pub struct SetStorageOpt {
+	/// Bucket name
+	pub bucket: String,
+
+	/// Checksums computed for every upload: a comma-separated list, or `none`
+	#[structopt(long = "default-checksum-algos")]
+	pub default_checksum_algos: Option<String>,
+
+	/// Digests under which content can be found (SHA1, SHA256, BLAKE3):
+	/// a comma-separated list, or `none`
+	#[structopt(long = "hash-index-algos")]
+	pub hash_index_algos: Option<String>,
+
+	/// `default` (the node setting), `none`, or a zstd level
+	#[structopt(long = "compression", allow_hyphen_values = true)]
+	pub compression: Option<String>,
+
+	/// `fixed`, or `fastcdc:MIN,AVG,MAX` with sizes in bytes
+	#[structopt(long = "chunking")]
+	pub chunking: Option<String>,
+
+	/// `on` or `off`: skip sending blocks already held when content is
+	/// overwritten by itself
+	#[structopt(long = "cas-dedup-overwrite")]
+	pub cas_dedup_overwrite: Option<String>,
+
+	/// `replicated`, or `erasure:DATA+PARITY[,MIN_BLOCK_BYTES]` (for example
+	/// `erasure:4+2,65536`): blocks of at least that size are stored as
+	/// shards. The cluster layout must have the same erasure coding shape.
+	#[structopt(long = "storage-policy")]
+	pub storage_policy: Option<String>,
 }
 
 #[derive(StructOpt, Debug)]
@@ -728,6 +780,9 @@ pub enum RepairWhat {
 	/// Rebalance data blocks among HDDs on individual nodes
 	#[structopt(name = "rebalance", version = garage_version())]
 	Rebalance,
+	/// Add objects which predate the hash index of their bucket to it
+	#[structopt(name = "hash-index", version = garage_version())]
+	HashIndex,
 }
 
 #[derive(StructOpt, Debug, Eq, PartialEq, Clone)]
@@ -878,4 +933,30 @@ pub enum MetaOperation {
 		#[structopt(long = "all")]
 		all: bool,
 	},
+}
+
+#[derive(StructOpt, Debug)]
+pub enum WalOperation {
+	/// Apply everything the log holds to the database and data directories
+	/// (the server must be stopped)
+	#[structopt(name = "drain", version = garage_version())]
+	Drain,
+
+	/// Abandon the log, for instance after restoring an older database. What
+	/// only the log holds is lost. The log directory is renamed, not deleted.
+	#[structopt(name = "detach", version = garage_version())]
+	Detach(WalDetachOpt),
+
+	/// Convert a log of format 1, written by an early pre-release build: apply
+	/// what it holds to the database and the data directories, and move it
+	/// aside (the server must be stopped)
+	#[structopt(name = "upgrade", version = garage_version())]
+	Upgrade,
+}
+
+#[derive(StructOpt, Debug)]
+pub struct WalDetachOpt {
+	/// Confirm that acknowledged writes may be lost
+	#[structopt(long = "accept-data-loss")]
+	pub accept_data_loss: bool,
 }

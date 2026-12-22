@@ -95,3 +95,20 @@ The entire procedure would look something like this:
   - it has to be run offline, in which case you will have to again take all nodes offline one after the other to run the repair
 
    For this last step, please refer to the specific documentation pertaining to the version upgrade you are doing.
+
+## Moving to this fork's storage format
+
+This fork uses its own RPC protocol version and its own format for object,
+multipart upload, version and bucket records. It is a major upgrade with the
+following additional restrictions:
+
+  - **The upgrade is offline.** Stop every node before starting any node with
+    the new binary. Old and new nodes refuse to connect to each other, so a
+    rolling upgrade leaves the cluster split.
+  - **Downgrading is not supported.** Records written or rewritten by the new
+    binary cannot be decoded by upstream Garage or by earlier builds of this
+    fork, which report errors for them instead of serving or repairing them.
+    The only way back is to restore the metadata backup taken before the
+    upgrade, losing every write made since.
+  - An old binary started on upgraded metadata is not stopped at startup: it
+    fails on each upgraded record it reads. Do not run one.

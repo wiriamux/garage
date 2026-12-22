@@ -93,6 +93,7 @@ impl Cli {
 			}),
 			RepairWhat::Aliases => RepairType::Aliases,
 			RepairWhat::ClearResyncQueue => RepairType::ClearResyncQueue,
+			RepairWhat::HashIndex => RepairType::HashIndex,
 		};
 
 		let res = self

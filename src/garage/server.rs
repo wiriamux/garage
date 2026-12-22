@@ -215,6 +215,9 @@ pub async fn run_server(
 	run_system.await?;
 	info!("Netapp exited");
 
+	#[cfg(feature = "acid-wal")]
+	let wal_checkpointer = garage.wal_checkpointer();
+
 	// Drop all references so that stuff can terminate properly
 	garage.system.cleanup();
 	drop(garage);
@@ -226,6 +229,14 @@ pub async fn run_server(
 	#[cfg(feature = "consul-discovery")]
 	if let Err(e) = deregister_consul_task.await {
 		error!("Error while joining Consul deregistration task: {}", e);
+	}
+
+	// Leave nothing behind which only the log holds. If this fails, nothing is
+	// lost: the next start replays the log.
+	#[cfg(feature = "acid-wal")]
+	if let Some(checkpointer) = wal_checkpointer {
+		info!("Checkpointing the WAL...");
+		checkpointer.checkpoint().await?;
 	}
 
 	info!("Cleaning up...");

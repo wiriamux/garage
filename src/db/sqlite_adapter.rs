@@ -11,7 +11,7 @@ use r2d2_sqlite::SqliteConnectionManager;
 use rusqlite::{params, Rows, Statement, Transaction};
 
 use crate::{
-	open::{Engine, OpenOpt},
+	open::{Engine, FsyncMode, OpenOpt},
 	Db, DbError, DbResult, Error, IDb, ITx, ITxFn, OnCommit, TxError, TxFnResult, TxOpError,
 	TxResult, TxValueIter, Value, ValueIter,
 };
@@ -23,7 +23,20 @@ pub use rusqlite;
 pub(crate) fn open_db(path: &PathBuf, opt: &OpenOpt) -> DbResult<Db> {
 	info!("Opening Sqlite database at: {}", path.display());
 	let manager = r2d2_sqlite::SqliteConnectionManager::file(path);
-	SqliteDb::open(manager, opt.fsync)
+	SqliteDb::open_with_pool(manager, opt.fsync, Pool::builder(), path.clone())
+}
+
+/// A database limited to `max_size` pooled connections, for lock-order tests
+#[cfg(test)]
+pub(crate) fn open_db_with_pool_size(path: &PathBuf, max_size: u32) -> DbResult<Db> {
+	SqliteDb::open_with_pool(
+		r2d2_sqlite::SqliteConnectionManager::file(path),
+		FsyncMode::Normal,
+		Pool::builder()
+			.max_size(max_size)
+			.connection_timeout(std::time::Duration::from_secs(3)),
+		path.clone(),
+	)
 }
 
 // ----
@@ -64,6 +77,17 @@ impl From<rusqlite::Error> for TxOpError {
 
 // -- db
 
+fn init_connection(db: &mut rusqlite::Connection, sync_mode: FsyncMode) -> rusqlite::Result<()> {
+	db.pragma_update(None, "journal_mode", "WAL")?;
+	db.pragma_update(None, "journal_size_limit", 1024 * 1024 * 1024)?;
+	let sync_pragma = match sync_mode {
+		FsyncMode::Off => "OFF",
+		FsyncMode::Normal => "NORMAL",
+		FsyncMode::Full => "FULL",
+	};
+	db.pragma_update(None, "synchronous", sync_pragma)
+}
+
 pub struct SqliteDb {
 	db: Pool<SqliteConnectionManager>,
 	trees: RwLock<Vec<Arc<str>>>,
@@ -71,24 +95,26 @@ pub struct SqliteDb {
 	// This emulates LMDB's approach where a single writer can be
 	// active at once.
 	write_lock: Mutex<()>,
+	path: std::path::PathBuf,
 }
 
 impl SqliteDb {
-	pub fn open(manager: SqliteConnectionManager, sync_mode: bool) -> DbResult<Db> {
-		let manager = manager.with_init(move |db| {
-			db.pragma_update(None, "journal_mode", "WAL")?;
-			db.pragma_update(None, "journal_size_limit", 1024 * 1024 * 1024)?;
-			if sync_mode {
-				db.pragma_update(None, "synchronous", "NORMAL")?;
-			} else {
-				db.pragma_update(None, "synchronous", "OFF")?;
-			}
-			Ok(())
-		});
+	pub fn open(manager: SqliteConnectionManager, sync_mode: FsyncMode) -> DbResult<Db> {
+		Self::open_with_pool(manager, sync_mode, Pool::builder(), Default::default())
+	}
+
+	fn open_with_pool(
+		manager: SqliteConnectionManager,
+		sync_mode: FsyncMode,
+		pool: r2d2::Builder<SqliteConnectionManager>,
+		path: std::path::PathBuf,
+	) -> DbResult<Db> {
+		let manager = manager.with_init(move |db| init_connection(db, sync_mode));
 		let s = Self {
-			db: Pool::builder().build(manager)?,
+			db: pool.build(manager)?,
 			trees: RwLock::new(vec![]),
 			write_lock: Mutex::new(()),
+			path,
 		};
 		Ok(Db(Arc::new(s)))
 	}
@@ -102,6 +128,11 @@ impl SqliteDb {
 			.get(i)
 			.cloned()
 			.ok_or_else(|| DbError("invalid tree id".into()))
+	}
+
+	/// Path of the database file, to restrict failpoints to one instance
+	fn scope(&self) -> std::path::PathBuf {
+		self.path.clone()
 	}
 
 	fn internal_get(&self, db: &Connection, tree: &str, key: &[u8]) -> DbResult<Option<Value>> {
@@ -175,6 +206,34 @@ impl IDb for SqliteDb {
 		self.db.get()?.execute("VACUUM INTO ?1", params![path])?;
 		info!("Finished sqlite VACUUM INTO `{}`", path);
 
+		Ok(())
+	}
+
+	fn sync_checkpoint(&self) -> DbResult<()> {
+		// Connection first, then the writer lock, like every transaction
+		let conn = self.db.get()?;
+		let _lock = self.write_lock.lock().unwrap();
+		// Do not keep writers waiting long behind a slow reader
+		conn.busy_timeout(std::time::Duration::from_secs(1))?;
+		let res = conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| {
+			Ok((
+				row.get::<_, i64>(0)?,
+				row.get::<_, i64>(1)?,
+				row.get::<_, i64>(2)?,
+			))
+		});
+		conn.busy_timeout(std::time::Duration::from_secs(5))?;
+		let (busy, log, checkpointed) = res?;
+		if busy != 0 {
+			return Err(DbError(
+				format!(
+					"SQLite checkpoint blocked by another connection (log={}, checkpointed={}): \
+					 the database is not durable yet",
+					log, checkpointed
+				)
+				.into(),
+			));
+		}
 		Ok(())
 	}
 
@@ -295,6 +354,10 @@ impl IDb for SqliteDb {
 	fn transaction(&self, f: &dyn ITxFn) -> TxResult<OnCommit, ()> {
 		let mut db = self.db.get().map_err(Error::from).map_err(TxError::Db)?;
 		let trees = self.trees.read().unwrap();
+		garage_failpoint::hit_scoped("sqlite.tx.before_write_lock", &self.scope())
+			.map_err(DbError::from)
+			.map_err(Error::from)
+			.map_err(TxError::Db)?;
 		let lock = self.write_lock.lock();
 
 		trace!("trying transaction");
@@ -304,6 +367,10 @@ impl IDb for SqliteDb {
 		};
 		let res = match f.try_on(&mut tx) {
 			TxFnResult::Ok(on_commit) => {
+				garage_failpoint::hit_scoped("sqlite.commit", &self.scope())
+					.map_err(DbError::from)
+					.map_err(Error::from)
+					.map_err(TxError::Db)?;
 				tx.tx.commit().map_err(Error::from).map_err(TxError::Db)?;
 				Ok(on_commit)
 			}
@@ -627,4 +694,37 @@ where
 		Ok(y) => y,
 	};
 	Some(Ok((k, v)))
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	/// WAL-U3: every sync mode reaches `SQLite`
+	#[test]
+	fn u3_sync_modes_set_the_pragmas() {
+		let dir = mktemp::Temp::new_dir().unwrap();
+		for (mode, expected) in [
+			(FsyncMode::Off, 0),
+			(FsyncMode::Normal, 1),
+			(FsyncMode::Full, 2),
+		] {
+			let mut db = rusqlite::Connection::open(dir.as_path().join("db")).unwrap();
+			init_connection(&mut db, mode).unwrap();
+			let get = |pragma: &str| {
+				db.query_row(&format!("PRAGMA {}", pragma), [], |row| {
+					row.get::<_, rusqlite::types::Value>(0)
+				})
+				.unwrap()
+			};
+			assert_eq!(
+				get("synchronous"),
+				rusqlite::types::Value::Integer(expected)
+			);
+			assert_eq!(
+				get("journal_mode"),
+				rusqlite::types::Value::Text("wal".into())
+			);
+		}
+	}
 }

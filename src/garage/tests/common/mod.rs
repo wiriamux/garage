@@ -7,10 +7,14 @@ use k2v_client::K2vClient;
 #[macro_use]
 pub mod macros;
 
+pub mod audit;
 pub mod client;
+pub mod cluster;
 pub mod custom_requester;
 pub mod ext;
+pub mod failpoint;
 pub mod garage;
+pub mod verifiable_load;
 
 pub use garage_api_admin::api::ApiBucketKeyPerm as BucketKeyPerm;
 
@@ -43,7 +47,7 @@ impl Context {
 		let garage = garage::instance();
 		let key = garage.key(None);
 		let client = client::build_client(&key);
-		let admin_client = reqwest::Client::new();
+		let admin_client = http_client();
 		let custom_request = CustomRequester::new_s3(garage, &key);
 		#[cfg(feature = "k2v")]
 		let k2v_request = CustomRequester::new_k2v(garage, &key);
@@ -158,6 +162,17 @@ impl Context {
 			.post(format!("{}/v2/{}", self.garage.admin_uri(), endpoint))
 			.bearer_auth(&self.garage.admin_token)
 	}
+}
+
+/// HTTP client whose every request times out
+pub fn http_client() -> reqwest::Client {
+	if rustls::crypto::CryptoProvider::get_default().is_none() {
+		_ = rustls::crypto::ring::default_provider().install_default();
+	}
+	reqwest::Client::builder()
+		.timeout(std::time::Duration::from_secs(60))
+		.build()
+		.expect("build http client")
 }
 
 pub fn context() -> Context {

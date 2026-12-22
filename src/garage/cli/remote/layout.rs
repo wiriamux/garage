@@ -159,21 +159,49 @@ impl Cli {
 
 	pub async fn cmd_config_layout(&self, config_opt: ConfigLayoutOpt) -> Result<(), Error> {
 		let mut did_something = false;
-		match config_opt.redundancy {
-			None => (),
-			Some(r_str) => {
-				let r = parse_zone_redundancy(&r_str)?;
+		// the parameters travel together: whichever the request does not
+		// change is sent as it is now
+		let layout = self.api_request(GetClusterLayoutRequest).await?;
+		let current = layout.staged_parameters.unwrap_or(layout.parameters);
+		let mut zone_redundancy = current.zone_redundancy;
+		let mut erasure_coding = None;
 
-				self.api_request(UpdateClusterLayoutRequest {
-					roles: vec![],
-					parameters: Some(LayoutParameters { zone_redundancy: r }),
-				})
-				.await?;
-				println!(
-					"The zone redundancy parameter has been set to '{}'.",
-					display_zone_redundancy(r)
-				);
-				did_something = true;
+		if let Some(r_str) = config_opt.redundancy {
+			zone_redundancy = parse_zone_redundancy(&r_str)?;
+			did_something = true;
+		}
+		if let Some(shape) = config_opt.erasure_coding {
+			erasure_coding = Some(parse_erasure_coding(&shape)?);
+			did_something = true;
+		}
+		if config_opt.no_erasure_coding {
+			erasure_coding = Some(ErasureCodingShape {
+				data_shards: 0,
+				parity_shards: 0,
+			});
+			did_something = true;
+		}
+
+		if did_something {
+			self.api_request(UpdateClusterLayoutRequest {
+				roles: vec![],
+				parameters: Some(LayoutParameters {
+					zone_redundancy,
+					erasure_coding,
+				}),
+			})
+			.await?;
+			println!(
+				"Zone redundancy: '{}'.",
+				display_zone_redundancy(zone_redundancy)
+			);
+			match erasure_coding {
+				Some(s) if s.data_shards > 0 => println!(
+					"Erasure coding: {} data + {} parity shards (staged, not yet applied).",
+					s.data_shards, s.parity_shards
+				),
+				Some(_) => println!("Erasure coding: off (staged, not yet applied)."),
+				None => (),
 			}
 		}
 
@@ -404,6 +432,9 @@ pub fn print_cluster_layout(layout: &GetClusterLayoutResponse, empty_msg: &str) 
 			"Zone redundancy: {}",
 			display_zone_redundancy(layout.parameters.zone_redundancy),
 		);
+		if let Some(ec) = display_erasure_coding(&layout.parameters) {
+			println!("Erasure coding: {}", ec);
+		}
 	} else {
 		println!("{}", empty_msg);
 	}
@@ -448,6 +479,10 @@ pub fn print_staging_role_changes(layout: &GetClusterLayoutResponse) -> bool {
 				"Zone redundancy: {}",
 				display_zone_redundancy(p.zone_redundancy)
 			);
+			println!(
+				"Erasure coding: {}",
+				display_erasure_coding(p).unwrap_or_else(|| "off".into())
+			);
 		}
 		true
 	} else {
@@ -460,6 +495,26 @@ pub fn display_zone_redundancy(z: ZoneRedundancy) -> String {
 		ZoneRedundancy::Maximum => "maximum".into(),
 		ZoneRedundancy::AtLeast(x) => x.to_string(),
 	}
+}
+
+pub fn parse_erasure_coding(s: &str) -> Result<ErasureCodingShape, Error> {
+	let bad = || {
+		Error::Message(format!(
+			"'{}' is not a shape of erasure coding: write DATA+PARITY, for example 4+2",
+			s
+		))
+	};
+	let (k, m) = s.split_once('+').ok_or_else(bad)?;
+	Ok(ErasureCodingShape {
+		data_shards: k.trim().parse().map_err(|_| bad())?,
+		parity_shards: m.trim().parse().map_err(|_| bad())?,
+	})
+}
+
+pub fn display_erasure_coding(p: &LayoutParameters) -> Option<String> {
+	p.erasure_coding
+		.filter(|s| s.data_shards > 0)
+		.map(|s| format!("{} data + {} parity shards", s.data_shards, s.parity_shards))
 }
 
 pub fn parse_zone_redundancy(s: &str) -> Result<ZoneRedundancy, Error> {

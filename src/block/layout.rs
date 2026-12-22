@@ -250,7 +250,10 @@ impl DataLayout {
 				}
 				(None, None) => {
 					let mkr = hex::encode(garage_util::data::gen_uuid().as_slice());
-					std::fs::write(&marker_path, &mkr)?;
+					let mut file = std::fs::File::create(&marker_path)?;
+					std::io::Write::write_all(&mut file, mkr.as_bytes())?;
+					file.sync_all()?;
+					std::fs::File::open(&dir.path)?.sync_all()?;
 					self.markers.insert(dir.path.clone(), mkr);
 				}
 			}

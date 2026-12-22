@@ -13,6 +13,11 @@ pub fn build_client(key: &Key) -> Client {
 		.region(super::REGION)
 		.credentials_provider(credentials)
 		.behavior_version(BehaviorVersion::latest())
+		.timeout_config(
+			aws_sdk_s3::config::timeout::TimeoutConfig::builder()
+				.operation_timeout(std::time::Duration::from_secs(60))
+				.build(),
+		)
 		.build();
 
 	Client::from_conf(config)

@@ -10,6 +10,8 @@
   target ? null,
   release ? false,
   features ? null,
+  # features enabled on top of `features`, for CI
+  extraFeatures ? [],
   webadmin ? null,
   extraTestEnv ? {}
 }:
@@ -60,7 +62,14 @@ let
 
   craneLib = (crane.mkLib pkgs).overrideToolchain toolchainFn;
 
-  src = craneLib.cleanCargoSource ../.;
+  # Cargo sources, and the C source which the WAL power-loss tests compile
+  src = pkgs.lib.cleanSourceWith {
+    src = ../.;
+    filter = path: type:
+      (craneLib.filterCargoSources path type)
+      || (pkgs.lib.hasSuffix "/src/garage/tests/powerloss/shim.c" path)
+      || (pkgs.lib.hasInfix "/src/wal/testdata/" path);
+  };
 
   /* We ship some parts of the code disabled by default by putting them behind a flag.
      It speeds up the compilation (when the feature is not required) and released crates have less dependency by default (less attack surface, disk space, etc.).
@@ -79,7 +88,7 @@ let
       "journald"
     ]) ++ (lib.optional (webadmin != null) "webadmin"));
 
-  featuresStr = lib.concatStringsSep "," rootFeatures;
+  featuresStr = lib.concatStringsSep "," (rootFeatures ++ extraFeatures);
 
   /* We compile fully static binaries with musl to simplify deployment on most systems.
      When possible, we reactivate PIE hardening (see above).
@@ -211,6 +220,9 @@ in rec {
   garage-test = craneLib.cargoTest (commonArgs // {
     cargoArtifacts = garage-test-deps;
     doInstallCargoArtifacts = false;
+  } // lib.optionalAttrs (lib.elem "acid-wal" extraFeatures) {
+    # tools which the durability tests run
+    nativeCheckInputs = [ pkgs.strace pkgs.procps ];
   } // extraTestEnv);
 
   # ---- source code linting ----

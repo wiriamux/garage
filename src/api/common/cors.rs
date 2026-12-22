@@ -223,7 +223,7 @@ mod tests {
 			&["GET", "PUT"],
 			&["content-type", "x-custom"],
 		);
-		let headers = vec!["content-type", "x-custom"];
+		let headers = ["content-type", "x-custom"];
 
 		assert!(cors_rule_matches(
 			&rule,
@@ -260,7 +260,7 @@ mod tests {
 	#[test]
 	fn does_not_match_when_a_requested_header_is_not_allowed() {
 		let rule = cors_rule(&["*"], &["GET"], &["content-type"]);
-		let headers = vec!["content-type", "x-not-allowed"];
+		let headers = ["content-type", "x-not-allowed"];
 
 		assert!(!cors_rule_matches(
 			&rule,
@@ -273,7 +273,7 @@ mod tests {
 	#[test]
 	fn wildcard_origin_method_and_headers_match_anything() {
 		let rule = cors_rule(&["*"], &["*"], &["*"]);
-		let headers = vec!["x-anything"];
+		let headers = ["x-anything"];
 
 		assert!(cors_rule_matches(
 			&rule,
@@ -286,7 +286,7 @@ mod tests {
 	#[test]
 	fn wildcard_origin_regex() {
 		let rule = cors_rule(&["https://*.localhost.com"], &["*"], &["*"]);
-		let headers = vec!["x-anything"];
+		let headers = ["x-anything"];
 
 		assert!(cors_rule_matches(
 			&rule,

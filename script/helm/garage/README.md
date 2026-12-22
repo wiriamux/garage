@@ -47,6 +47,7 @@ S3-compatible object store for small self-hosted geo-distributed deployments
 | garage.replicationFactor | string | `"3"` | Default to 3 replicas, see [the replication_factor section](https://garagehq.deuxfleurs.fr/documentation/reference-manual/configuration/#replication_factor). |
 | garage.rpcBindAddr | string | `"[::]:3901"` | Port used for node-to-node RPC |
 | garage.rpcSecret | string | `""` | If not given, a random secret will be generated and stored in a Secret object |
+| garage.s3.api.allowNonAtomicConditionalWrites | bool | `false` | Accept If-Match / If-None-Match on writes although they are not atomic across nodes. |
 | garage.s3.api.bindAddr | string | `"[::]:3900"` |  |
 | garage.s3.api.region | string | `"garage"` |  |
 | garage.s3.api.rootDomain | string | `".s3.garage.tld"` |  |
@@ -54,6 +55,7 @@ S3-compatible object store for small self-hosted geo-distributed deployments
 | garage.s3.web.index | string | `"index.html"` |  |
 | garage.s3.web.rootDomain | string | `".web.garage.tld"` |  |
 | garage.singleNode | bool | `false` | Start Garage with `--single-node`, run one StatefulSet replica, and render replication_factor = 1 in the generated garage.toml, if using garageTomlString or existingConfigMap, set replication_factor = 1 yourself. |
+| garage.wal.enabled | bool | `false` | Single-node write-ahead log. Needs an image built with the `acid-wal` feature and singleNode: true. |
 | image.pullPolicy | string | `"IfNotPresent"` |  |
 | image.repository | string | `"dxflrs/amd64_garage"` | default to amd64 docker image |
 | image.tag | string | `""` | set the image tag, please prefer using the chart version and not this, to avoid compatibility issues |

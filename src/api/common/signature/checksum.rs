@@ -25,6 +25,7 @@ pub const X_AMZ_CHECKSUM_CRC64NVME: HeaderName =
 	HeaderName::from_static("x-amz-checksum-crc64nvme");
 pub const X_AMZ_CHECKSUM_SHA1: HeaderName = HeaderName::from_static("x-amz-checksum-sha1");
 pub const X_AMZ_CHECKSUM_SHA256: HeaderName = HeaderName::from_static("x-amz-checksum-sha256");
+pub const X_AMZ_CHECKSUM_BLAKE3: HeaderName = HeaderName::from_static("x-amz-checksum-blake3");
 
 // Values for x-amz-checksum-type
 pub const COMPOSITE: &str = "COMPOSITE";
@@ -36,6 +37,7 @@ pub type Crc64NvmeChecksum = [u8; 8];
 pub type Md5Checksum = [u8; 16];
 pub type Sha1Checksum = [u8; 20];
 pub type Sha256Checksum = [u8; 32];
+pub type Blake3Checksum = [u8; 32];
 
 // -- MAP OF CRC ALGORITHMS :
 // CRC32        -> CrcAlgorithm::Crc32IsoHdlc
@@ -58,8 +60,32 @@ pub struct ExpectedChecksums {
 	pub md5: Option<String>,
 	// content_sha256 (as a Hash / FixedBytes32)
 	pub sha256: Option<Hash>,
-	// extra x-amz-checksum-* header
+	// primary extra x-amz-checksum-* header
 	pub extra: Option<ChecksumValue>,
+	// all extra x-amz-checksum-* headers (for multi-hash verification)
+	pub extras: Vec<ChecksumValue>,
+	// additional algorithms to compute even without an expected value
+	pub compute_algos: Vec<ChecksumAlgorithm>,
+}
+
+impl ExpectedChecksums {
+	/// Return all expected `x-amz-checksum-*` values (`extra` and `extras`),
+	/// deduplicated by algorithm.
+	pub fn all_expected_extras(&self) -> Vec<ChecksumValue> {
+		let mut out = Vec::new();
+		if let Some(c) = self.extra {
+			out.push(c);
+		}
+		for c in &self.extras {
+			if !out
+				.iter()
+				.any(|existing| existing.algorithm() == c.algorithm())
+			{
+				out.push(*c);
+			}
+		}
+		out
+	}
 }
 
 #[derive(Default)]
@@ -70,6 +96,7 @@ pub struct Checksummer {
 	pub md5: Option<Md5>,
 	pub sha1: Option<Sha1>,
 	pub sha256: Option<Sha256>,
+	pub blake3: Option<blake3::Hasher>,
 }
 
 #[derive(Default)]
@@ -80,6 +107,7 @@ pub struct Checksums {
 	pub md5: Option<Md5Checksum>,
 	pub sha1: Option<Sha1Checksum>,
 	pub sha256: Option<Sha256Checksum>,
+	pub blake3: Option<Blake3Checksum>,
 }
 
 impl Checksummer {
@@ -102,43 +130,52 @@ impl Checksummer {
 
 	pub fn add_expected(&mut self, expected: &ExpectedChecksums) {
 		if expected.md5.is_some() {
-			self.md5 = Some(Md5::new());
+			self.md5.get_or_insert_with(Md5::new);
 		}
-		if expected.sha256.is_some() || matches!(&expected.extra, Some(ChecksumValue::Sha256(_))) {
-			self.sha256 = Some(Sha256::new());
+		if expected.sha256.is_some() {
+			self.sha256.get_or_insert_with(Sha256::new);
 		}
-		if matches!(&expected.extra, Some(ChecksumValue::Crc32(_))) {
-			self.crc32 = Some(new_crc32());
+		for extra in expected.all_expected_extras() {
+			self.add_algorithm_mut(extra.algorithm());
 		}
-		if matches!(&expected.extra, Some(ChecksumValue::Crc32c(_))) {
-			self.crc32c = Some(new_crc32c());
+		for &algo in &expected.compute_algos {
+			self.add_algorithm_mut(algo);
 		}
-		if matches!(&expected.extra, Some(ChecksumValue::Crc64Nvme(_))) {
-			self.crc64nvme = Some(new_crc64nvme());
-		}
-		if matches!(&expected.extra, Some(ChecksumValue::Sha1(_))) {
-			self.sha1 = Some(Sha1::new());
+	}
+
+	pub fn add_algorithm_mut(&mut self, algo: ChecksumAlgorithm) {
+		match algo {
+			ChecksumAlgorithm::Crc32 => {
+				self.crc32.get_or_insert_with(new_crc32);
+			}
+			ChecksumAlgorithm::Crc32c => {
+				self.crc32c.get_or_insert_with(new_crc32c);
+			}
+			ChecksumAlgorithm::Crc64Nvme => {
+				self.crc64nvme.get_or_insert_with(new_crc64nvme);
+			}
+			ChecksumAlgorithm::Sha1 => {
+				self.sha1.get_or_insert_with(Sha1::new);
+			}
+			ChecksumAlgorithm::Sha256 => {
+				self.sha256.get_or_insert_with(Sha256::new);
+			}
+			ChecksumAlgorithm::Blake3 => {
+				self.blake3.get_or_insert_with(blake3::Hasher::new);
+			}
 		}
 	}
 
 	pub fn add_algorithm(mut self, algo: Option<ChecksumAlgorithm>) -> Self {
-		match algo {
-			Some(ChecksumAlgorithm::Crc32) => {
-				self.crc32 = Some(new_crc32());
-			}
-			Some(ChecksumAlgorithm::Crc32c) => {
-				self.crc32c = Some(new_crc32c());
-			}
-			Some(ChecksumAlgorithm::Crc64Nvme) => {
-				self.crc64nvme = Some(new_crc64nvme());
-			}
-			Some(ChecksumAlgorithm::Sha1) => {
-				self.sha1 = Some(Sha1::new());
-			}
-			Some(ChecksumAlgorithm::Sha256) => {
-				self.sha256 = Some(Sha256::new());
-			}
-			None => (),
+		if let Some(algo) = algo {
+			self.add_algorithm_mut(algo);
+		}
+		self
+	}
+
+	pub fn add_algorithms(mut self, algos: &[ChecksumAlgorithm]) -> Self {
+		for &algo in algos {
+			self.add_algorithm_mut(algo);
 		}
 		self
 	}
@@ -162,6 +199,9 @@ impl Checksummer {
 		if let Some(sha256) = &mut self.sha256 {
 			sha256.update(bytes);
 		}
+		if let Some(blake3) = &mut self.blake3 {
+			blake3.update(bytes);
+		}
 	}
 
 	pub fn finalize(self) -> Checksums {
@@ -172,6 +212,7 @@ impl Checksummer {
 			md5: self.md5.map(|x| x.finalize()[..].try_into().unwrap()),
 			sha1: self.sha1.map(|x| x.finalize()[..].try_into().unwrap()),
 			sha256: self.sha256.map(|x| x.finalize()[..].try_into().unwrap()),
+			blake3: self.blake3.map(|x| *x.finalize().as_bytes()),
 		}
 	}
 }
@@ -203,17 +244,29 @@ impl Checksums {
 				}
 			}
 		}
-		if let Some(extra) = expected.extra {
+		for extra in expected.all_expected_extras() {
 			let algo = extra.algorithm();
 			let calculated = self.extract(Some(algo))?;
 			if calculated != Some(extra) {
-				return Err(Error::InvalidDigest(format!(
-					"Failed to validate checksum for algorithm {:?}: calculated {:?}, expected {:?}",
-					algo, calculated, extra
+				return Err(Error::BadDigest(format!(
+					"Failed to validate checksum for algorithm {:?}",
+					algo
 				)));
 			}
 		}
 		Ok(())
+	}
+
+	pub fn extract_many(&self, algos: &[ChecksumAlgorithm]) -> Result<Vec<ChecksumValue>, Error> {
+		let mut out = Vec::new();
+		for &algo in algos {
+			if !out.iter().any(|c: &ChecksumValue| c.algorithm() == algo) {
+				if let Some(val) = self.extract(Some(algo))? {
+					out.push(val);
+				}
+			}
+		}
+		Ok(out)
 	}
 
 	pub fn extract(&self, algo: Option<ChecksumAlgorithm>) -> Result<Option<ChecksumValue>, Error> {
@@ -254,6 +307,13 @@ impl Checksums {
 					)
 				})?))
 			}
+			Some(ChecksumAlgorithm::Blake3) => {
+				Some(ChecksumValue::Blake3(self.blake3.ok_or_else(|| {
+					CommonError::BadRequest(
+						"Requested checksum verification without providing checksum".to_string(),
+					)
+				})?))
+			}
 		})
 	}
 }
@@ -268,6 +328,7 @@ pub fn checksum_algorithm_str(algo: ChecksumAlgorithm) -> &'static str {
 		ChecksumAlgorithm::Crc64Nvme => "CRC64NVME",
 		ChecksumAlgorithm::Sha1 => "SHA1",
 		ChecksumAlgorithm::Sha256 => "SHA256",
+		ChecksumAlgorithm::Blake3 => "BLAKE3",
 	}
 }
 
@@ -278,6 +339,7 @@ pub fn parse_checksum_algorithm(algo: &str) -> Result<ChecksumAlgorithm, Error> 
 		"CRC64NVME" => Ok(ChecksumAlgorithm::Crc64Nvme),
 		"SHA1" => Ok(ChecksumAlgorithm::Sha1),
 		"SHA256" => Ok(ChecksumAlgorithm::Sha256),
+		"BLAKE3" => Ok(ChecksumAlgorithm::Blake3),
 		_ => Err(Error::bad_request("invalid checksum algorithm")),
 	}
 }
@@ -302,6 +364,7 @@ pub fn request_trailer_checksum_algorithm(
 		Some(x) if x == X_AMZ_CHECKSUM_CRC64NVME => Ok(Some(ChecksumAlgorithm::Crc64Nvme)),
 		Some(x) if x == X_AMZ_CHECKSUM_SHA1 => Ok(Some(ChecksumAlgorithm::Sha1)),
 		Some(x) if x == X_AMZ_CHECKSUM_SHA256 => Ok(Some(ChecksumAlgorithm::Sha256)),
+		Some(x) if x == X_AMZ_CHECKSUM_BLAKE3 => Ok(Some(ChecksumAlgorithm::Blake3)),
 		_ => Err(Error::bad_request("invalid checksum algorithm")),
 	}
 }
@@ -314,14 +377,15 @@ pub fn is_checksum_value_header(name: &HeaderName) -> bool {
 		X_AMZ_CHECKSUM_CRC64NVME,
 		X_AMZ_CHECKSUM_SHA1,
 		X_AMZ_CHECKSUM_SHA256,
+		X_AMZ_CHECKSUM_BLAKE3,
 	]
 	.contains(name)
 }
 
-/// Extract the value of any of the x-amz-checksum-* headers
-pub fn request_checksum_value(
+/// Extract all `x-amz-checksum-*` header values present in `headers`.
+pub fn request_checksum_values(
 	headers: &HeaderMap<HeaderValue>,
-) -> Result<Option<ChecksumValue>, Error> {
+) -> Result<Vec<ChecksumValue>, Error> {
 	let mut ret = vec![];
 
 	if headers.contains_key(X_AMZ_CHECKSUM_CRC32) {
@@ -342,6 +406,18 @@ pub fn request_checksum_value(
 	if headers.contains_key(X_AMZ_CHECKSUM_SHA256) {
 		ret.push(extract_checksum_value(headers, ChecksumAlgorithm::Sha256)?);
 	}
+	if headers.contains_key(X_AMZ_CHECKSUM_BLAKE3) {
+		ret.push(extract_checksum_value(headers, ChecksumAlgorithm::Blake3)?);
+	}
+
+	Ok(ret)
+}
+
+/// Extract the value of any of the x-amz-checksum-* headers (rejects multiple)
+pub fn request_checksum_value(
+	headers: &HeaderMap<HeaderValue>,
+) -> Result<Option<ChecksumValue>, Error> {
+	let mut ret = request_checksum_values(headers)?;
 
 	if ret.len() > 1 {
 		return Err(Error::bad_request(
@@ -398,6 +474,14 @@ pub fn extract_checksum_value(
 				.ok_or_bad_request("invalid x-amz-checksum-sha256 header")?;
 			Ok(ChecksumValue::Sha256(sha256))
 		}
+		ChecksumAlgorithm::Blake3 => {
+			let blake3 = headers
+				.get(X_AMZ_CHECKSUM_BLAKE3)
+				.and_then(|x| BASE64_STANDARD.decode(x).ok())
+				.and_then(|x| x.try_into().ok())
+				.ok_or_bad_request("invalid x-amz-checksum-blake3 header")?;
+			Ok(ChecksumValue::Blake3(blake3))
+		}
 	}
 }
 
@@ -412,6 +496,20 @@ pub fn encode_checksum_value(value: &[u8], composite_part_count: Option<u64>) ->
 
 pub fn add_checksum_response_headers(
 	checksum: &Option<ChecksumValue>,
+	checksum_type: Option<ChecksumType>,
+	composite_part_count: Option<u64>,
+	resp: http::response::Builder,
+) -> Result<http::response::Builder, Error> {
+	match checksum {
+		Some(c) => {
+			add_multi_checksum_response_headers(&[*c], checksum_type, composite_part_count, resp)
+		}
+		None => add_multi_checksum_response_headers(&[], checksum_type, composite_part_count, resp),
+	}
+}
+
+pub fn add_multi_checksum_response_headers(
+	checksums: &[ChecksumValue],
 	checksum_type: Option<ChecksumType>,
 	composite_part_count: Option<u64>,
 	mut resp: http::response::Builder,
@@ -430,35 +528,42 @@ pub fn add_checksum_response_headers(
 		}
 		(_, None) => None,
 	};
-	match checksum {
-		Some(ChecksumValue::Crc32(crc32)) => {
-			resp = resp.header(
-				X_AMZ_CHECKSUM_CRC32,
-				encode_checksum_value(crc32, part_count),
-			);
+	for checksum in checksums {
+		match checksum {
+			ChecksumValue::Crc32(crc32) => {
+				resp = resp.header(
+					X_AMZ_CHECKSUM_CRC32,
+					encode_checksum_value(crc32, part_count),
+				);
+			}
+			ChecksumValue::Crc32c(crc32c) => {
+				resp = resp.header(
+					X_AMZ_CHECKSUM_CRC32C,
+					encode_checksum_value(crc32c, part_count),
+				);
+			}
+			ChecksumValue::Crc64Nvme(crc64nvme) => {
+				resp = resp.header(
+					X_AMZ_CHECKSUM_CRC64NVME,
+					encode_checksum_value(crc64nvme, part_count),
+				);
+			}
+			ChecksumValue::Sha1(sha1) => {
+				resp = resp.header(X_AMZ_CHECKSUM_SHA1, encode_checksum_value(sha1, part_count));
+			}
+			ChecksumValue::Sha256(sha256) => {
+				resp = resp.header(
+					X_AMZ_CHECKSUM_SHA256,
+					encode_checksum_value(sha256, part_count),
+				);
+			}
+			ChecksumValue::Blake3(blake3) => {
+				resp = resp.header(
+					X_AMZ_CHECKSUM_BLAKE3,
+					encode_checksum_value(blake3, part_count),
+				);
+			}
 		}
-		Some(ChecksumValue::Crc32c(crc32c)) => {
-			resp = resp.header(
-				X_AMZ_CHECKSUM_CRC32C,
-				encode_checksum_value(crc32c, part_count),
-			);
-		}
-		Some(ChecksumValue::Crc64Nvme(crc64nvme)) => {
-			resp = resp.header(
-				X_AMZ_CHECKSUM_CRC64NVME,
-				encode_checksum_value(crc64nvme, part_count),
-			);
-		}
-		Some(ChecksumValue::Sha1(sha1)) => {
-			resp = resp.header(X_AMZ_CHECKSUM_SHA1, encode_checksum_value(sha1, part_count));
-		}
-		Some(ChecksumValue::Sha256(sha256)) => {
-			resp = resp.header(
-				X_AMZ_CHECKSUM_SHA256,
-				encode_checksum_value(sha256, part_count),
-			);
-		}
-		None => (),
 	}
 	match checksum_type {
 		Some(ChecksumType::Composite) => {
@@ -517,8 +622,57 @@ mod tests {
 	fn only_value_headers_are_checksum_value_headers() {
 		assert!(is_checksum_value_header(&X_AMZ_CHECKSUM_CRC32));
 		assert!(is_checksum_value_header(&X_AMZ_CHECKSUM_SHA256));
+		assert!(is_checksum_value_header(&X_AMZ_CHECKSUM_BLAKE3));
 		assert!(!is_checksum_value_header(&X_AMZ_CHECKSUM_MODE));
 		assert!(!is_checksum_value_header(&X_AMZ_CHECKSUM_ALGORITHM));
 		assert!(!is_checksum_value_header(&X_AMZ_CHECKSUM_TYPE));
+	}
+
+	#[test]
+	fn blake3_parse_and_multi_hash_verify() {
+		assert_eq!(
+			parse_checksum_algorithm("BLAKE3").unwrap(),
+			ChecksumAlgorithm::Blake3
+		);
+		assert_eq!(checksum_algorithm_str(ChecksumAlgorithm::Blake3), "BLAKE3");
+
+		let payload = b"hello multi-hash world";
+		let sha1: [u8; 20] = Sha1::digest(payload).into();
+		let sha256: [u8; 32] = Sha256::digest(payload).into();
+		let b3: [u8; 32] = *blake3::hash(payload).as_bytes();
+
+		let mut headers = HeaderMap::new();
+		headers.insert(
+			X_AMZ_CHECKSUM_SHA1,
+			BASE64_STANDARD.encode(sha1).parse().unwrap(),
+		);
+		headers.insert(
+			X_AMZ_CHECKSUM_SHA256,
+			BASE64_STANDARD.encode(sha256).parse().unwrap(),
+		);
+		headers.insert(
+			X_AMZ_CHECKSUM_BLAKE3,
+			BASE64_STANDARD.encode(b3).parse().unwrap(),
+		);
+
+		let vals = request_checksum_values(&headers).unwrap();
+		assert_eq!(vals.len(), 3);
+		assert!(request_checksum_value(&headers).is_err());
+
+		let expected = ExpectedChecksums {
+			extra: vals.first().copied(),
+			extras: vals.clone(),
+			..Default::default()
+		};
+		let mut checksummer = Checksummer::init(&expected, false);
+		checksummer.update(payload);
+		let checksums = checksummer.finalize();
+		assert!(checksums.verify(&expected).is_ok());
+
+		// Mismatch on one of the digests fails closed with BadDigest
+		let mut bad_expected = expected.clone();
+		bad_expected.extras[2] = ChecksumValue::Blake3([0xff; 32]);
+		let err = checksums.verify(&bad_expected).unwrap_err();
+		assert!(matches!(err, Error::BadDigest(_)));
 	}
 }

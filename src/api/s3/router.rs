@@ -22,6 +22,8 @@ pub enum Endpoint {
 		key: String,
 		upload_id: String,
 	},
+	BatchHashLink {},
+	BatchHashProbe {},
 	CompleteMultipartUpload {
 		key: String,
 		upload_id: String,
@@ -157,6 +159,11 @@ pub enum Endpoint {
 	GetPublicAccessBlock {
 	},
 	HeadBucket {
+	},
+	ProbeDigest {
+		checksum_algo: String,
+		checksum: String,
+		size: u64,
 	},
 	HeadObject {
 		key: String,
@@ -443,6 +450,7 @@ impl Endpoint {
 				EMPTY => HeadObject(opt_parse::part_number, query_opt::version_id),
 			],
 			no_key: [
+				EMPTY if checksum_algo => ProbeDigest(query::checksum_algo, query::checksum, parse::size),
 				EMPTY => HeadBucket,
 			]
 		}
@@ -462,6 +470,8 @@ impl Endpoint {
 			no_key: [
 				EMPTY => PostObject,
 				DELETE => DeleteObjects,
+				HASH_LINK => BatchHashLink,
+				HASH_PROBE => BatchHashProbe,
 			]
 		}
 	}
@@ -584,6 +594,8 @@ impl Endpoint {
 			[
 				// Bucket-wide
 				HeadBucket,
+				ProbeDigest,
+				BatchHashProbe,
 				GetBucketAcl,
 				GetBucketLocation,
 				GetBucketVersioning,
@@ -614,6 +626,7 @@ impl Endpoint {
 				CopyObject,
 				DeleteObject,
 				DeleteObjects,
+				BatchHashLink,
 
 				// Multipart uploads
 				CreateMultipartUpload,
@@ -696,6 +709,8 @@ generateQueryParameters! {
 		"cors" => CORS,
 		"delete" => DELETE,
 		"encryption" => ENCRYPTION,
+		"hash-link" => HASH_LINK,
+		"hash-probe" => HASH_PROBE,
 		"intelligent-tiering" => INTELLIGENT_TIERING,
 		"inventory" => INVENTORY,
 		"legal-hold" => LEGAL_HOLD,
@@ -722,6 +737,8 @@ generateQueryParameters! {
 		"website" => WEBSITE
 	],
 	fields: [
+		"checksum" => checksum,
+		"checksum-algo" => checksum_algo,
 		"continuation-token" => continuation_token,
 		"delimiter" => delimiter,
 		"encoding-type" => encoding_type,
@@ -743,6 +760,7 @@ generateQueryParameters! {
 		"response-content-type" => response_content_type,
 		"response-expires" => response_expires,
 		"select-type" => select_type,
+		"size" => size,
 		"start-after" => start_after,
 		"uploadId" => upload_id,
 		"upload-id-marker" => upload_id_marker,
@@ -797,6 +815,7 @@ mod tests {
         (@actual_method PUT) => {{ "PUT" }};
         (@actual_method OWNER_PUT) => {{ "PUT" }};
         (@actual_method POST) => {{ "POST" }};
+        (@actual_method READ_POST) => {{ "POST" }};
         (@actual_method OWNER_POST) => {{ "POST" }};
         (@actual_method DELETE) => {{ "DELETE" }};
         (@actual_method OWNER_DELETE) => {{ "DELETE" }};
@@ -829,6 +848,11 @@ mod tests {
         (@auth POST $uri:expr) => {{
             assert_eq!(parse("POST", concat!("/my_bucket", $uri), None, None).0.authorization_type(),
                 Authorization::Write,
+                "in POST {}", $uri)
+        }};
+        (@auth READ_POST $uri:expr) => {{
+            assert_eq!(parse("POST", concat!("/my_bucket", $uri), None, None).0.authorization_type(),
+                Authorization::Read,
                 "in POST {}", $uri)
         }};
         (@auth OWNER_POST $uri:expr) => {{
@@ -945,6 +969,8 @@ mod tests {
 			DELETE "/my-third-image.jpg?versionId=UIORUnfndfiufdisojhr398493jfdkjFJjkndnqUifhnw89493jJFJ" => DeleteObject
 			DELETE "/Key+?versionId=VersionId" => DeleteObject
 			POST "/?delete" => DeleteObjects
+			POST "/?hash-link" => BatchHashLink
+			READ_POST "/?hash-probe" => BatchHashProbe
 			DELETE "/exampleobject?tagging" => DeleteObjectTagging
 			DELETE "/{Key+}?tagging&versionId=VersionId" => DeleteObjectTagging
 			OWNER_DELETE "/?publicAccessBlock" => DeletePublicAccessBlock

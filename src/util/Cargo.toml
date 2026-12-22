@@ -14,6 +14,7 @@ path = "lib.rs"
 # See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
 
 [dependencies]
+garage_failpoint.workspace = true
 garage_db.workspace = true
 garage_net.workspace = true
 
@@ -52,11 +53,14 @@ opentelemetry.workspace = true
 rustc_version.workspace = true
 
 [dev-dependencies]
+garage_failpoint = { workspace = true, features = ["enabled"] }
 mktemp.workspace = true
 
 [features]
 k2v = []
 arbitrary = ["dep:arbitrary"]
+# Test-only failpoints, never enable in a release build
+failpoints = []
 
 [lints]
 workspace = true

@@ -99,6 +99,19 @@ impl Cli {
 		}
 		format_table(healthy_nodes);
 
+		let behind: Vec<String> = status
+			.nodes
+			.iter()
+			.filter(|n| n.ec_shards_missing.unwrap_or(0) > 0)
+			.map(|n| format!("{:.16}: {}", n.id, n.ec_shards_missing.unwrap_or(0)))
+			.collect();
+		if !behind.is_empty() {
+			println!(
+				"\nWARNING: erasure coded blocks are under-protected, shards missing at the last repair pass: {}",
+				behind.join(", ")
+			);
+		}
+
 		let tf = timeago::Formatter::new();
 		let mut drain_msg = false;
 		let mut failed_nodes = vec!["ID\tHostname\tTags\tZone\tCapacity\tLast seen".to_string()];

@@ -25,6 +25,7 @@ use crate::cors::*;
 use crate::delete::*;
 use crate::error::*;
 use crate::get::*;
+use crate::hash_index::*;
 use crate::lifecycle::*;
 use crate::list::*;
 use crate::multipart::*;
@@ -226,6 +227,13 @@ impl ApiHandler for S3ApiServer {
 				let response = Response::builder().body(empty_body()).unwrap();
 				Ok(response)
 			}
+			Endpoint::ProbeDigest {
+				checksum_algo,
+				checksum,
+				size,
+			} => handle_probe_digest(ctx, checksum_algo, checksum, size).await,
+			Endpoint::BatchHashProbe {} => handle_batch_hash_probe(ctx, req).await,
+			Endpoint::BatchHashLink {} => handle_batch_hash_link(ctx, req).await,
 			Endpoint::DeleteBucket {} => handle_delete_bucket(ctx).await,
 			Endpoint::GetBucketLocation {} => handle_get_bucket_location(ctx),
 			Endpoint::GetBucketVersioning {} => handle_get_bucket_versioning(),

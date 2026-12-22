@@ -304,9 +304,12 @@ impl BlockResyncManager {
 		}
 	}
 
-	async fn resync_block(&self, manager: &BlockManager, hash: &Hash) -> Result<(), Error> {
-		let existing_path = manager.find_block(hash).await;
-		let exists = existing_path.is_some();
+	pub(crate) async fn resync_block(
+		&self,
+		manager: &BlockManager,
+		hash: &Hash,
+	) -> Result<(), Error> {
+		let exists = manager.has_block(hash).await;
 		let rc = manager.rc.get_block_rc(hash)?;
 
 		if exists != rc.is_needed() || exists != rc.is_nonzero() {
@@ -328,8 +331,6 @@ impl BlockResyncManager {
 			}
 
 			info!("Resync block {:?}: offloading and deleting", hash);
-			let existing_path = existing_path.unwrap();
-
 			let mut who = manager.storage_nodes_of(hash)?;
 			if who.len() < manager.write_quorum {
 				return Err(Error::Message("Not trying to offload block because we don't have a quorum of nodes to write to".to_string()));
@@ -375,7 +376,7 @@ impl BlockResyncManager {
 						.add(1, &[KeyValue::new("to", format!("{:?}", node))]);
 				}
 
-				let block = manager.read_block_from(hash, &existing_path).await?;
+				let block = manager.read_block(hash).await?;
 				let (header, bytes) = block.into_parts();
 				let put_block_message = Req::new(BlockRpc::PutBlock {
 					hash: *hash,

@@ -43,6 +43,11 @@
         testWith = extraTestEnv: (compile (commonArgs //{
           inherit extraTestEnv;
         })).garage-test;
+
+        # the same build with the `acid-wal` feature
+        acidWalOutputs = compile (commonArgs // {
+          extraFeatures = [ "acid-wal" ];
+        });
       in
       {
         packages = {
@@ -64,9 +69,11 @@
           # lints (fmt, clippy)
           fmt = devOutputs.garage-cargo-fmt;
           clippy = devOutputs.garage-cargo-clippy;
+          clippy-acid-wal = acidWalOutputs.garage-cargo-clippy;
 
           # test = cargo test
           tests = testWith {};
+          tests-acid-wal = acidWalOutputs.garage-test;
           tests-lmdb = testWith {
             GARAGE_TEST_INTEGRATION_DB_ENGINE = "lmdb";
           };

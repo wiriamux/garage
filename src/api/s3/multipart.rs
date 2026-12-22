@@ -16,10 +16,10 @@ use garage_util::data::*;
 use garage_util::error::OkOrMessage;
 
 use garage_model::garage::Garage;
-use garage_model::s3::block_ref_table::*;
 use garage_model::s3::mpu_table::*;
 use garage_model::s3::object_table::*;
 use garage_model::s3::version_table::*;
+use garage_rpc::rpc_helper::OrderTag;
 
 use garage_api_common::helpers::*;
 use garage_api_common::signature::checksum::*;
@@ -27,10 +27,38 @@ use garage_api_common::signature::checksum::*;
 use crate::api_server::{ReqBody, ResBody};
 use crate::encryption::{has_encryption_header, EncryptionParams, OekDerivationInfo};
 use crate::error::*;
+use crate::get::slice_block_stream;
 use crate::put::*;
 use crate::xml as s3_xml;
 
 // ----
+
+/// Digests of the content of a version, computed from its stored blocks
+async fn content_digests_of(
+	ctx: &ReqCtx,
+	version: &Version,
+	algos: &[ChecksumAlgorithm],
+) -> Result<Vec<ChecksumValue>, Error> {
+	let order_stream = OrderTag::stream();
+	let mut checksummer = Checksummer::new().add_algorithms(algos);
+	for (i, (_, block)) in version.blocks.items().iter().enumerate() {
+		let mut data = ctx
+			.garage
+			.block_manager
+			.rpc_get_block_streaming_scheme(
+				&block.hash,
+				block.scheme_id,
+				Some(order_stream.order(i as u64)),
+			)
+			.await?;
+		// A block reused by a ranged copy only contributes part of its bytes
+		data = slice_block_stream(data, block.block_offset.unwrap_or(0), block.size);
+		while let Some(chunk) = data.next().await {
+			checksummer.update(&chunk.ok_or_message("Error reading block")?);
+		}
+	}
+	Ok(checksummer.finalize().extract_many(algos)?)
+}
 
 pub async fn handle_create_multipart_upload(
 	ctx: ReqCtx,
@@ -53,6 +81,8 @@ pub async fn handle_create_multipart_upload(
 		headers,
 		checksum: None,
 		checksum_type: None,
+		extra_checksums: vec![],
+		content_digests: vec![],
 	};
 
 	// Determine whether object should be encrypted, and if so the key
@@ -129,13 +159,16 @@ pub async fn handle_put_part(
 
 	let upload_id = decode_upload_id(upload_id)?;
 
+	let provided_checksums = request_checksum_values(req.headers())?;
 	let expected_checksums = ExpectedChecksums {
 		md5: match req.headers().get("content-md5") {
 			Some(x) => Some(x.to_str()?.to_string()),
 			None => None,
 		},
 		sha256: None,
-		extra: request_checksum_value(req.headers())?,
+		extra: provided_checksums.first().copied(),
+		extras: provided_checksums.clone(),
+		compute_algos: ctx.bucket_params.default_checksum_algos().to_vec(),
 	};
 
 	let key = key.to_string();
@@ -154,7 +187,11 @@ pub async fn handle_put_part(
 	let (stream, stream_checksums) = req_body.streaming_with_checksums();
 	let stream = stream.map_err(Error::from);
 
-	let mut chunker = StreamChunker::new(stream, garage.config.block_size);
+	let mut chunker = StreamChunker::with_mode(
+		stream,
+		garage.config.block_size,
+		&ctx.bucket_params.chunking_mode(),
+	);
 
 	// Read first chuck, and at the same time try to get object to see if it exists
 	let ((object, object_version, mut mpu), first_block) =
@@ -222,6 +259,7 @@ pub async fn handle_put_part(
 		first_block,
 		chunker,
 		Checksummer::new(),
+		&Default::default(),
 	)
 	.await?;
 
@@ -252,7 +290,7 @@ pub async fn handle_put_part(
 	encryption.add_response_headers(&mut resp);
 	// UploadPart responses carry the part-level checksum only,
 	// no x-amz-checksum-type header (same as AWS S3)
-	let resp = add_checksum_response_headers(&expected_checksums.extra, None, None, resp)?;
+	let resp = add_multi_checksum_response_headers(&provided_checksums, None, None, resp)?;
 	Ok(resp.body(empty_body())?)
 }
 
@@ -300,6 +338,9 @@ pub async fn handle_complete_multipart_upload(
 		..
 	} = &ctx;
 	let (req_head, req_body) = req.into_parts();
+
+	let conditions = PutOptions::parse(&req_head.headers)?;
+	crate::conditional::authorize(&ctx, &conditions)?;
 
 	let expected_checksum = request_checksum_value(&req_head.headers)?;
 	let req_checksum_algorithm = request_checksum_algorithm_and_type(
@@ -381,8 +422,8 @@ pub async fn handle_complete_multipart_upload(
 			Some(part) if part.etag.as_ref() == Some(&req_part.etag) && part.size.is_some() => {
 				if req_part.checksum.is_some() && part.checksum != req_part.checksum {
 					return Err(Error::InvalidDigest(format!(
-						"Invalid checksum for part {}: in request = {:?}, uploaded part = {:?}",
-						req_part.part_number, req_part.checksum, part.checksum
+						"Invalid checksum for part {}",
+						req_part.part_number
 					)));
 				}
 				parts.push(*part);
@@ -399,6 +440,11 @@ pub async fn handle_complete_multipart_upload(
 			.ok_or_internal_error("Part version missing from version table")
 	}))
 	.await?;
+
+	// Nothing is written if the preconditions fail: the upload stays usable
+	let guard =
+		crate::conditional::lock_and_check(&ctx, &key, &conditions, object_version.timestamp)
+			.await?;
 
 	// Create final version and block refs
 	let mut final_version = Version::new(
@@ -425,12 +471,15 @@ pub async fn handle_complete_multipart_upload(
 	}
 	garage.version_table.insert(&final_version).await?;
 
-	let block_refs = final_version.blocks.items().iter().map(|(_, b)| BlockRef {
-		block: b.hash,
-		version: upload_id,
-		deleted: false.into(),
-	});
+	let (block_refs, ec_refs) = garage_model::s3::ec_block_ref_table::split_refs(
+		upload_id,
+		final_version.blocks.items().iter().map(|(_, b)| b),
+		false,
+	);
 	garage.block_ref_table.insert_many(block_refs).await?;
+	if !ec_refs.is_empty() {
+		garage.ec_block_ref_table.insert_many(ec_refs).await?;
+	}
 
 	// Calculate checksum and etag of final object
 	// To understand how etags are calculated, read more here:
@@ -447,7 +496,7 @@ pub async fn handle_complete_multipart_upload(
 	let (checksum_md5, checksum_extra) = checksummer.finalize();
 
 	if expected_checksum.is_some() && checksum_extra != expected_checksum {
-		return Err(Error::InvalidDigest(
+		return Err(Error::BadDigest(
 			"Failed to validate x-amz-checksum-*".into(),
 		));
 	}
@@ -479,18 +528,36 @@ pub async fn handle_complete_multipart_upload(
 				headers: meta.into_owned().headers,
 				checksum: checksum_extra,
 				checksum_type: checksum_algorithm.map(|(_, ty)| ty),
+				extra_checksums: vec![],
+				content_digests: vec![],
 			};
 			encryption.encrypt_meta(new_meta)?
 		}
 	};
 
+	// The checksum of a multipart object is usually a digest of digests: the
+	// hash index needs digests of the content itself
+	let mut object_encryption = object_encryption;
+	if let ObjectVersionEncryption::Plaintext { inner } = &mut object_encryption {
+		let algos = ctx.bucket_params.hash_index_algos();
+		if !algos.is_empty() {
+			match content_digests_of(&ctx, &final_version, algos).await {
+				Ok(digests) => inner.content_digests = digests,
+				Err(e) => warn!("Could not hash {:?} for the hash index: {}", key, e),
+			}
+		}
+	}
+	let is_plaintext = matches!(object_encryption, ObjectVersionEncryption::Plaintext { .. });
+
 	// Write final object version
+	let object_meta = ObjectVersionMeta {
+		encryption: object_encryption,
+		size: total_size,
+		etag: etag.clone(),
+	};
+	let indexed_checksums = object_meta.content_digests();
 	object_version.state = ObjectVersionState::Complete(ObjectVersionData::FirstBlock(
-		ObjectVersionMeta {
-			encryption: object_encryption,
-			size: total_size,
-			etag: etag.clone(),
-		},
+		object_meta,
 		final_version
 			.blocks
 			.items()
@@ -501,7 +568,18 @@ pub async fn handle_complete_multipart_upload(
 	));
 
 	let final_object = Object::new(*bucket_id, key.clone(), vec![object_version]);
-	garage.object_table.insert(&final_object).await?;
+	crate::conditional::insert_committed(garage, final_object, guard).await?;
+
+	crate::hash_index::tombstone_object_versions(&ctx, &object).await;
+	crate::hash_index::index_version(
+		&ctx,
+		&key,
+		upload_id,
+		total_size,
+		is_plaintext,
+		&indexed_checksums,
+	)
+	.await;
 
 	// Composite checksums get a -N suffix (same as AWS S3)
 	let composite_part_count = match checksum_algorithm {
@@ -550,6 +628,13 @@ pub async fn handle_complete_multipart_upload(
 		},
 		checksum_sha256: match &checksum_extra {
 			Some(ChecksumValue::Sha256(x)) => Some(s3_xml::Value(encode_checksum_value(
+				x,
+				composite_part_count,
+			))),
+			_ => None,
+		},
+		checksum_blake3: match &checksum_extra {
+			Some(ChecksumValue::Blake3(x)) => Some(s3_xml::Value(encode_checksum_value(
 				x,
 				composite_part_count,
 			))),
@@ -697,6 +782,7 @@ fn parse_complete_multipart_upload_body(
 				"ChecksumCRC64NVME" => Crc64Nvme,
 				"ChecksumSHA1" => Sha1,
 				"ChecksumSHA256" => Sha256,
+				"ChecksumBLAKE3" => Blake3,
 			});
 
 			parts.push(CompleteMultipartUploadPart {
@@ -739,7 +825,8 @@ pub fn request_checksum_algorithm_and_type(
 			match (checksum_type, algo) {
 				(ChecksumType::Composite, ChecksumAlgorithm::Crc64Nvme)
 				| (ChecksumType::FullObject, ChecksumAlgorithm::Sha1)
-				| (ChecksumType::FullObject, ChecksumAlgorithm::Sha256) => Err(Error::bad_request(format!(
+				| (ChecksumType::FullObject, ChecksumAlgorithm::Sha256)
+				| (ChecksumType::FullObject, ChecksumAlgorithm::Blake3) => Err(Error::bad_request(format!(
 					"checksum type {:?} is not supported for algorithm {:?}",
 					checksum_type, algo
 				))),
@@ -789,6 +876,7 @@ pub(crate) enum MultipartExtraChecksummer {
 	CompositeCrc(ChecksumAlgorithm, CrcDigest),
 	CompositeSha1(Sha1),
 	CompositeSha256(Sha256),
+	CompositeBlake3(Box<blake3::Hasher>),
 }
 
 impl MultipartExtraChecksummer {
@@ -812,6 +900,9 @@ impl MultipartExtraChecksummer {
 			(ChecksumAlgorithm::Sha1, ChecksumType::Composite) => Self::CompositeSha1(Sha1::new()),
 			(ChecksumAlgorithm::Sha256, ChecksumType::Composite) => {
 				Self::CompositeSha256(Sha256::new())
+			}
+			(ChecksumAlgorithm::Blake3, ChecksumType::Composite) => {
+				Self::CompositeBlake3(Box::new(blake3::Hasher::new()))
 			}
 			_ => unreachable!(),
 		}
@@ -855,6 +946,9 @@ impl MultipartExtraChecksummer {
 			(Self::CompositeSha256(sha256), Some(ChecksumValue::Sha256(x))) => {
 				sha256.update(x);
 			}
+			(Self::CompositeBlake3(hasher), Some(ChecksumValue::Blake3(x))) => {
+				hasher.update(&x);
+			}
 			_ => {
 				return Err(Error::internal_error(format!(
 					"part checksum was not computed correctly, got: {:?}",
@@ -891,6 +985,7 @@ impl MultipartExtraChecksummer {
 			Self::CompositeSha256(sha256) => {
 				ChecksumValue::Sha256(sha256.finalize()[..].try_into().unwrap())
 			}
+			Self::CompositeBlake3(hasher) => ChecksumValue::Blake3(*hasher.finalize().as_bytes()),
 		}
 	}
 }

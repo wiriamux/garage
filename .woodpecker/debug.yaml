@@ -31,6 +31,11 @@ steps:
     commands:
       - nix-build -j4 --attr flakePackages.clippy
 
+  - name: check lints with clippy (acid-wal)
+    image: nixpkgs/nix:nixos-24.05
+    commands:
+      - nix-build -j4 --attr flakePackages.clippy-acid-wal
+
   - name: build
     image: nixpkgs/nix:nixos-24.05
     commands:
@@ -50,6 +55,11 @@ steps:
     image: nixpkgs/nix:nixos-24.05
     commands:
       - nix-build -j4 --attr flakePackages.tests-fjall
+
+  - name: unit + func + durability tests (acid-wal)
+    image: nixpkgs/nix:nixos-24.05
+    commands:
+      - nix-build -j4 --attr flakePackages.tests-acid-wal
 
   - name: integration tests
     image: nixpkgs/nix:nixos-24.05

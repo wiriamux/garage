@@ -16,6 +16,7 @@ use garage_model::bucket_table::*;
 use garage_model::garage::Garage;
 use garage_model::permission::*;
 use garage_model::s3::mpu_table;
+use garage_model::s3::object_table::ChecksumAlgorithm;
 use garage_model::s3::object_table::*;
 
 use garage_api_common::common_error::CommonError;
@@ -23,6 +24,7 @@ use garage_api_common::xml;
 
 use crate::api::*;
 use crate::error::*;
+use crate::layout::check_ec_shape;
 use crate::{Admin, RequestHandler};
 
 impl RequestHandler for ListBucketsRequest {
@@ -380,6 +382,28 @@ impl RequestHandler for UpdateBucketRequest {
 			}
 		}
 
+		if let Some(dedup) = self.body.cas_dedup_overwrite {
+			state.cas_dedup_overwrite.update(dedup);
+		}
+
+		if let Some(algos) = self.body.default_checksum_algos {
+			state.set_default_checksum_algos(parse_checksum_algo_list(algos)?);
+		}
+		if let Some(algos) = self.body.hash_index_algos {
+			let algos = parse_checksum_algo_list(algos)?;
+			if algos.iter().any(|algo| {
+				!matches!(
+					algo,
+					ChecksumAlgorithm::Sha1 | ChecksumAlgorithm::Sha256 | ChecksumAlgorithm::Blake3
+				)
+			}) {
+				return Err(Error::bad_request(
+					"hashIndexAlgos only accepts SHA1, SHA256 and BLAKE3",
+				));
+			}
+			state.set_hash_index_algos(algos);
+		}
+
 		if let Some(q) = self.body.quotas {
 			state.quotas.update(BucketQuotas {
 				max_size: q.max_size,
@@ -417,6 +441,98 @@ impl RequestHandler for UpdateBucketRequest {
 			};
 
 			state.lifecycle_config.update(lifecycle_config.into());
+		}
+
+		if let Some(cl) = self.body.compression_level {
+			state.compression.update(match cl {
+				ApiCompressionLevel::Default => CompressionSetting::Global,
+				ApiCompressionLevel::None => CompressionSetting::Disabled,
+				ApiCompressionLevel::Level(lvl) => {
+					if !(MIN_COMPRESSION_LEVEL..=MAX_COMPRESSION_LEVEL).contains(&lvl) {
+						return Err(Error::bad_request(format!(
+							"compressionLevel must be between {} and {}",
+							MIN_COMPRESSION_LEVEL, MAX_COMPRESSION_LEVEL
+						)));
+					}
+					CompressionSetting::Level(lvl)
+				}
+			});
+		}
+
+		if let Some(cm) = self.body.chunking_mode {
+			let mode = match cm {
+				ApiChunkingMode::Fixed => ChunkingMode::Fixed,
+				ApiChunkingMode::FastCdc {
+					min_size,
+					avg_size,
+					max_size,
+				} => ChunkingMode::FastCdc {
+					min_size,
+					avg_size,
+					max_size,
+				},
+			};
+			if !mode.is_valid() {
+				return Err(Error::bad_request(format!(
+					"Invalid FastCDC sizes: require {} <= minSize <= avgSize <= maxSize <= {}",
+					ChunkingMode::MIN_CHUNK_SIZE,
+					ChunkingMode::MAX_CHUNK_SIZE
+				)));
+			}
+			state.chunking_mode.update(mode);
+		}
+
+		if let Some(policy) = self.body.storage_policy {
+			let policy = match policy {
+				ApiStoragePolicy::Replicated => StoragePolicy::Replicated,
+				ApiStoragePolicy::ErasureCoded {
+					data_shards,
+					parity_shards,
+					min_block_size,
+				} => {
+					let layout = garage.system.cluster_layout();
+					let current = layout.current()?;
+					check_ec_shape(
+						ErasureCodingShape {
+							data_shards,
+							parity_shards,
+						},
+						current.replication_factor,
+					)
+					.map_err(Error::bad_request)?;
+					if data_shards == 0 {
+						return Err(Error::bad_request(
+							"erasure coding needs data shards: use the replicated policy to turn it off",
+						));
+					}
+					// the layout must already have the same shape, and every
+					// node must announce the format: otherwise the writes of the
+					// bucket could not be stored as promised
+					if current.ec_data_shards != data_shards
+						|| current.ec_parity_shards != parity_shards
+					{
+						return Err(Error::bad_request(format!(
+							"the cluster layout does not have erasure coding of {} data and {} parity shards: set it with `garage layout config --erasure-coding {}+{}` and apply the layout first",
+							data_shards, parity_shards, data_shards, parity_shards
+						)));
+					}
+					garage
+						.system
+						.check_ec_capability(garage_block::ec_rpc::EC_FORMAT_NEEDED)
+						.map_err(|nodes| {
+							Error::bad_request(format!(
+								"{} node(s) of the cluster do not announce erasure coding: upgrade them, or try again in a few seconds if they have only just started",
+								nodes.len()
+							))
+						})?;
+					StoragePolicy::ErasureCoded {
+						data_shards,
+						parity_shards,
+						min_block_size,
+					}
+				}
+			};
+			state.storage_policy.update(policy);
 		}
 
 		garage.bucket_table.insert(&bucket).await?;
@@ -838,9 +954,65 @@ async fn bucket_info_results(
 			max_size: quotas.max_size,
 			max_objects: quotas.max_objects,
 		},
+		cas_dedup_overwrite: *state.cas_dedup_overwrite.get(),
+		default_checksum_algos: state
+			.default_checksum_algos()
+			.iter()
+			.map(|a| garage_api_common::signature::checksum::checksum_algorithm_str(*a).to_string())
+			.collect(),
+		hash_index_algos: state
+			.hash_index_algos()
+			.iter()
+			.map(|a| garage_api_common::signature::checksum::checksum_algorithm_str(*a).to_string())
+			.collect(),
+		compression_level: match state.compression_level() {
+			None => None,
+			Some(None) => Some(ApiCompressionLevel::None),
+			Some(Some(lvl)) => Some(ApiCompressionLevel::Level(lvl)),
+		},
+		storage_policy: match state.storage_policy() {
+			StoragePolicy::Replicated => None,
+			StoragePolicy::ErasureCoded {
+				data_shards,
+				parity_shards,
+				min_block_size,
+			} => Some(ApiStoragePolicy::ErasureCoded {
+				data_shards,
+				parity_shards,
+				min_block_size,
+			}),
+		},
+		chunking_mode: match state.chunking_mode() {
+			ChunkingMode::Fixed => None,
+			ChunkingMode::FastCdc {
+				min_size,
+				avg_size,
+				max_size,
+			} => Some(ApiChunkingMode::FastCdc {
+				min_size,
+				avg_size,
+				max_size,
+			}),
+		},
 	};
 
 	Ok(res)
+}
+
+fn parse_checksum_algo_list(
+	algos: Vec<String>,
+) -> Result<Vec<garage_model::s3::object_table::ChecksumAlgorithm>, Error> {
+	let mut parsed = Vec::with_capacity(algos.len());
+	for algo in algos {
+		let algo = garage_api_common::signature::checksum::parse_checksum_algorithm(
+			&algo.to_ascii_uppercase(),
+		)
+		.map_err(|_| Error::bad_request(format!("Invalid checksum algorithm: {}", algo)))?;
+		if !parsed.contains(&algo) {
+			parsed.push(algo);
+		}
+	}
+	Ok(parsed)
 }
 
 fn parse_bucket_id(id: &str) -> Result<Uuid, Error> {

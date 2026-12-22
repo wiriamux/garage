@@ -59,6 +59,10 @@ pub enum Error {
 	#[error("At least one of the preconditions you specified did not hold")]
 	PreconditionFailed,
 
+	/// Another write to the key was accepted while this conditional write was in progress
+	#[error("A conflicting operation occurred on this key, please retry")]
+	ConditionalRequestConflict,
+
 	/// Parts specified in CMU request do not match parts actually uploaded
 	#[error("Parts given to CompleteMultipartUpload do not match uploaded parts")]
 	InvalidPart,
@@ -71,6 +75,10 @@ pub enum Error {
 	/// (here we are more lenient than AWS S3)
 	#[error("Proposed upload is smaller than the minimum allowed object size")]
 	EntityTooSmall,
+
+	/// Request payload exceeds the maximum allowed size
+	#[error("{0}")]
+	PayloadTooLarge(String),
 
 	// Category: bad request
 	/// The request contained an invalid UTF-8 sequence in its path or in other parameters
@@ -156,6 +164,7 @@ impl Error {
 			Error::NoSuchKey => "NoSuchKey",
 			Error::NoSuchUpload => "NoSuchUpload",
 			Error::PreconditionFailed => "PreconditionFailed",
+			Error::ConditionalRequestConflict => "ConditionalRequestConflict",
 			Error::InvalidPart => "InvalidPart",
 			Error::InvalidPartOrder => "InvalidPartOrder",
 			Error::EntityTooSmall => "EntityTooSmall",
@@ -170,6 +179,7 @@ impl Error {
 			Error::NoSuchCORSConfiguration => "NoSuchCORSConfiguration",
 			Error::NoSuchLifecycleConfiguration => "NoSuchLifecycleConfiguration",
 			Error::BadDigest(_) => "BadDigest",
+			Error::PayloadTooLarge(_) => "EntityTooLarge",
 		}
 	}
 }
@@ -184,6 +194,8 @@ impl ApiError for Error {
 			| Error::NoSuchCORSConfiguration
 			| Error::NoSuchLifecycleConfiguration => StatusCode::NOT_FOUND,
 			Error::PreconditionFailed => StatusCode::PRECONDITION_FAILED,
+			Error::PayloadTooLarge(_) => StatusCode::PAYLOAD_TOO_LARGE,
+			Error::ConditionalRequestConflict => StatusCode::CONFLICT,
 			Error::InvalidRange(_) => StatusCode::RANGE_NOT_SATISFIABLE,
 			Error::InvalidXmlSe(_) => StatusCode::INTERNAL_SERVER_ERROR,
 			Error::AuthorizationHeaderMalformed { .. }

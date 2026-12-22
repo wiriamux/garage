@@ -13,7 +13,7 @@ use heed::{BytesDecode, Env, EnvFlags, RoTxn, RwTxn, WithTls};
 type Database = heed::Database<Bytes, Bytes>;
 
 use crate::{
-	open::{Engine, OpenOpt},
+	open::{Engine, FsyncMode, OpenOpt},
 	Db, DbError, DbResult, Error, IDb, ITx, ITxFn, OnCommit, TxError, TxFnResult, TxOpError,
 	TxResult, TxValueIter, Value, ValueIter,
 };
@@ -39,10 +39,7 @@ pub(crate) fn open_db(path: &PathBuf, opt: &OpenOpt) -> DbResult<Db> {
 	env_builder.max_dbs(100);
 	env_builder.map_size(map_size);
 	env_builder.max_readers(2048);
-	let mut env_flags = EnvFlags::NO_READ_AHEAD | EnvFlags::NO_META_SYNC;
-	if !opt.fsync {
-		env_flags |= EnvFlags::NO_SYNC;
-	}
+	let env_flags = env_flags(opt.fsync);
 	let open_res = unsafe {
 		env_builder.flags(env_flags);
 		env_builder.open(path)
@@ -58,6 +55,14 @@ pub(crate) fn open_db(path: &PathBuf, opt: &OpenOpt) -> DbResult<Db> {
 		)),
 		Err(e) => Err(DbError(format!("Cannot open LMDB database: {}", e).into())),
 		Ok(db) => Ok(LmdbDb::init(db)),
+	}
+}
+
+fn env_flags(fsync: FsyncMode) -> EnvFlags {
+	match fsync {
+		FsyncMode::Off => EnvFlags::NO_READ_AHEAD | EnvFlags::NO_META_SYNC | EnvFlags::NO_SYNC,
+		FsyncMode::Normal => EnvFlags::NO_READ_AHEAD | EnvFlags::NO_META_SYNC,
+		FsyncMode::Full => EnvFlags::NO_READ_AHEAD,
 	}
 }
 
@@ -164,6 +169,11 @@ impl IDb for LmdbDb {
 		let path = Engine::Lmdb.db_path(base_path);
 		self.db
 			.copy_to_path(path, heed::CompactionOption::Enabled)?;
+		Ok(())
+	}
+
+	fn sync_checkpoint(&self) -> DbResult<()> {
+		self.db.force_sync()?;
 		Ok(())
 	}
 
@@ -475,4 +485,17 @@ pub fn recommended_map_size() -> usize {
 pub fn recommended_map_size() -> usize {
 	tracing::warn!("LMDB is not recommended on 32-bit systems, database size will be limited");
 	1usize << 30
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	/// WAL-U3: full mode syncs data and meta page on every commit
+	#[test]
+	fn u3_sync_modes_set_the_flags() {
+		assert!(!env_flags(FsyncMode::Full).intersects(EnvFlags::NO_SYNC | EnvFlags::NO_META_SYNC));
+		assert!(!env_flags(FsyncMode::Normal).contains(EnvFlags::NO_SYNC));
+		assert!(env_flags(FsyncMode::Off).contains(EnvFlags::NO_SYNC));
+	}
 }

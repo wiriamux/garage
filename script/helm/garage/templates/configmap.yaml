@@ -47,6 +47,17 @@ data:
     s3_region = "{{ .Values.garage.s3.api.region }}"
     api_bind_addr = "{{ .Values.garage.s3.api.bindAddr }}"
     root_domain = "{{ .Values.garage.s3.api.rootDomain }}"
+    {{- if .Values.garage.s3.api.allowNonAtomicConditionalWrites }}
+    allow_non_atomic_conditional_writes = true
+    {{- end }}
+
+    {{- if .Values.garage.wal.enabled }}
+    {{- if not .Values.garage.singleNode }}
+    {{- fail "garage.wal.enabled requires garage.singleNode" }}
+    {{- end }}
+    [wal]
+    enabled = true
+    {{- end }}
 
     [s3_web]
     bind_addr = "{{ .Values.garage.s3.web.bindAddr }}"

@@ -20,6 +20,8 @@ use garage_api_common::signature;
 
 pub type Body = FullBody<hyper::body::Bytes>;
 
+const REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+
 /// You should ever only use this to send requests AWS sdk won't send,
 /// like to reproduce behavior of unusual implementations found to be
 /// problematic.
@@ -33,9 +35,13 @@ pub struct CustomRequester {
 
 impl CustomRequester {
 	pub fn new_s3(instance: &Instance, key: &Key) -> Self {
+		Self::new_s3_at(instance.s3_uri(), key.clone())
+	}
+
+	pub fn new_s3_at(uri: Uri, key: Key) -> Self {
 		CustomRequester {
-			key: key.clone(),
-			uri: instance.s3_uri(),
+			key,
+			uri,
 			service: "s3",
 			client: Client::builder(TokioExecutor::new()).build_http(),
 		}
@@ -385,17 +391,16 @@ impl<'a> RequestBuilder<'a> {
 			.body(Body::from(body))
 			.unwrap();
 
-		let result = self
-			.requester
-			.client
-			.request(request)
+		let result = tokio::time::timeout(REQUEST_TIMEOUT, self.requester.client.request(request))
 			.await
+			.map_err(|_| "request timed out".to_string())?
 			.map_err(|err| format!("hyper client error: {}", err))?;
 
 		let (head, body) = result.into_parts();
 		let body = Body::new(
-			body.collect()
+			tokio::time::timeout(REQUEST_TIMEOUT, body.collect())
 				.await
+				.map_err(|_| "response body timed out".to_string())?
 				.map_err(|err| format!("hyper client error in body.collect: {}", err))?
 				.to_bytes(),
 		);

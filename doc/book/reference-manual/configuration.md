@@ -115,6 +115,7 @@ Top-level configuration options, in alphabetical order:
 [`data_fsync`](#data_fsync),
 [`db_engine`](#db_engine),
 [`disable_scrub`](#disable_scrub),
+[`ec_degraded_ack`](#ec_degraded_ack),
 [`lmdb_map_size`](#lmdb_map_size),
 [`metadata_auto_snapshot_interval`](#metadata_auto_snapshot_interval),
 [`metadata_dir`](#metadata_dir),
@@ -481,6 +482,16 @@ impacts on the Garage node while it is running. If the cluster is under heavy
 write load when a snapshot operation is running, this might also cause the
 database file to grow in size significantly as pages cannot be recycled easily.
 
+#### `ec_degraded_ack` {#ec_degraded_ack}
+
+Only for buckets stored with erasure coding. By default a write is
+acknowledged only when all of the `k + m` shards of each block are durable,
+so with a node away the write fails. Set this to `true` to acknowledge a write
+with one shard fewer than the parity shards missing: the data stays readable
+and survives the loss of one more node, and the missing shard is rebuilt when
+the node returns. Such writes are counted by the metric
+`block_ec_degraded_writes`. Default: `false`.
+
 #### `disable_scrub` {#disable_scrub}
 
 By default, Garage runs a scrub of the data directory approximately once per
@@ -627,6 +638,13 @@ Compression is done synchronously, setting a value too high will add latency to 
 
 This value can be different between nodes, compression is done by the node which receive the
 API call.
+
+A bucket can override this value through the admin API (`compressionLevel` in
+`UpdateBucket`: `"default"`, `"none"` or a level from -99 to 22). Blocks are
+shared by content across objects and buckets, so compression is first writer
+wins: a block that is already stored is not rewritten, whatever the setting of
+the bucket that references it again. Changing a setting only affects blocks
+stored afterwards.
 
 #### `rpc_secret`, `rpc_secret_file` or `GARAGE_RPC_SECRET`, `GARAGE_RPC_SECRET_FILE` (env) {#rpc_secret}
 
@@ -858,6 +876,65 @@ It will also impact the S3 API when it needs to return a string corresponding to
 
 If it is not defined and `root_domain` is not set, it will default to `true`.
 
+#### `allow_non_atomic_conditional_writes` {#s3_api_allow_non_atomic_conditional_writes}
+
+`If-Match` and `If-None-Match` on writes (`PutObject`, `CopyObject`,
+`CompleteMultipartUpload`, POST) are only atomic when a single process serves
+all writes: a layout with one storage node and `replication_factor = 1`. Garage
+has no consensus protocol, so in any other layout two nodes can both accept a
+write that should have excluded the other. Such requests are therefore refused
+with `501 NotImplemented` unless this option is set to `true` (default:
+`false`). With it, the preconditions are still checked, and are serialized on
+each node, but writes through different nodes can race.
+
+Unconditional writes are not serialized with conditional ones: between them,
+the write that started last wins.
+
+Conditions other than `If-None-Match: *` compare ETags and need read
+permission on the bucket in addition to write permission.
+
+The bucket setting `casDedupOverwrite` (admin API `UpdateBucket`, default
+`false`) lets an overwrite with identical content, announced with a SHA-256 or
+BLAKE3 checksum, skip sending blocks that the storage nodes confirm they hold.
+It is still a normal write: new version, metadata and modification time.
+
+
+### The `[wal]` section
+
+A write-ahead log that makes acknowledged writes durable with a single `fsync`
+per batch. It needs a binary built with the `acid-wal` feature, which release
+builds do not include yet, and is meant for a single node. Disabled by default.
+
+```toml
+[wal]
+enabled = true
+```
+
+| Option | Default | Meaning |
+|---|---|---|
+| `enabled` | `false` | Use the log |
+| `dir` | `wal` in `metadata_dir` | Directory of the log |
+| `max_size` | `1 GiB` | Writes are refused beyond this size, which only happens if checkpoints stop progressing. Also bounds the memory held by inlined blocks |
+| `inline_block_max` | `64 KiB` | Blocks up to this size are stored in the log |
+| `segment_size` | `64 MiB` | Size of one log file |
+| `checkpoint_size` | `128 MiB` | Log written before a checkpoint is triggered |
+| `checkpoint_interval_secs` | `60` | Longest time between checkpoints |
+| `group_commit_max_delay_ms` | `1` | How long a write waits for others to share its `fsync` |
+| `underlying_db_sync` | `"normal"` | `metadata_fsync` of the database under the log; `"off"` is refused |
+
+A database that has been attached to a log refuses to start without it. To stop
+using the log, stop the server, run `garage wal drain`, then remove `[wal]`.
+
+After restoring an older snapshot of the metadata database, startup is refused.
+`garage wal detach --accept-data-loss` abandons the log: writes which only the
+log holds are lost, and the log directory is renamed, not deleted.
+
+A log written by an early pre-release build (format 1) is refused at startup
+with a message saying so. Stop the server and run `garage wal upgrade`: it
+applies what the log holds to the database and the data directories, and renames
+the old log directory to `wal.format1-<time>`, which it keeps. The next start
+creates a log of the current format. A log which is damaged anywhere but in its
+last, unfinished write is refused and nothing is changed.
 
 ### The `[s3_web]` section
 

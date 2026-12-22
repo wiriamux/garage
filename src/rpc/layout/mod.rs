@@ -3,6 +3,7 @@ use bytesize::ByteSize;
 use garage_util::crdt::{AutoCrdt, Crdt};
 use garage_util::data::Uuid;
 
+pub mod ec_slots;
 mod graph_algo;
 mod helper;
 mod history;
@@ -42,6 +43,9 @@ const NB_PARTITIONS: usize = 1usize << PARTITION_BITS;
 // Change this to u16 the day we want to have more than 256 nodes in a cluster
 pub type CompactNodeType = u8;
 pub const MAX_NODE_NUMBER: usize = 256;
+
+/// An erasure coding slot which has no node
+pub(crate) const EC_NO_NODE: u16 = 0xFFFF;
 
 // ======== actual data structures for the layout data ========
 // ======== that is persisted to disk                  ========
@@ -136,6 +140,17 @@ mod v09 {
 	#[derive(PartialEq, Eq, PartialOrd, Ord, Clone, Copy, Debug, Serialize, Deserialize)]
 	pub struct LayoutParameters {
 		pub zone_redundancy: ZoneRedundancy,
+		/// Erasure coding: data and parity shards of a stripe (both 0: none).
+		/// The layout computes the shard slots from them
+		/// (`docs/adr/ADR-003-erasure-coding.md`, section 4).
+		#[serde(default, skip_serializing_if = "is_zero")]
+		pub ec_data_shards: u8,
+		#[serde(default, skip_serializing_if = "is_zero")]
+		pub ec_parity_shards: u8,
+	}
+
+	fn is_zero(x: &u8) -> bool {
+		*x == 0
 	}
 
 	/// Zone redundancy: if set to AtLeast(x), the layout calculation will aim to store copies
@@ -175,7 +190,8 @@ mod v09 {
 					roles
 						.get(&node_id_vec[node as usize])
 						.and_then(|p| p.0.as_ref().and_then(|r| r.capacity))
-						.unwrap_or(0) / npart as u64
+						.unwrap_or(0)
+						/ npart as u64
 				})
 				.min()
 				.unwrap_or(0);
@@ -183,6 +199,8 @@ mod v09 {
 			// By default, zone_redundancy is maximum possible value
 			let parameters = LayoutParameters {
 				zone_redundancy: ZoneRedundancy::Maximum,
+				ec_data_shards: 0,
+				ec_parity_shards: 0,
 			};
 
 			Self {
@@ -282,6 +300,19 @@ mod v010 {
 		/// are indices in `node_id_vec`
 		#[serde(with = "serde_bytes")]
 		pub ring_assignment_data: Vec<CompactNodeType>,
+
+		/// Erasure coding: shards per stripe, data and parity (both 0: this
+		/// layout has no erasure coding assignment, as before this field existed)
+		#[serde(default)]
+		pub ec_data_shards: u8,
+		#[serde(default)]
+		pub ec_parity_shards: u8,
+		/// For every partition, the `ec_data_shards + ec_parity_shards` slots,
+		/// each an index in `node_id_vec` as a big endian u16 (`0xFFFF`: no node).
+		/// Slot `i` owns shard `i` of every block of the partition. Empty when
+		/// `ec_data_shards` is 0.
+		#[serde(default, with = "serde_bytes")]
+		pub ec_slots: Vec<u8>,
 	}
 
 	/// The staged changes for the next layout version
@@ -336,6 +367,9 @@ mod v010 {
 				node_id_vec: previous.node_id_vec,
 				nongateway_node_count,
 				ring_assignment_data: previous.ring_assignment_data,
+				ec_data_shards: 0,
+				ec_parity_shards: 0,
+				ec_slots: Vec::new(),
 			};
 			let update_tracker = UpdateTracker(
 				version

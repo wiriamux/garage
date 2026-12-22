@@ -229,6 +229,10 @@ pub struct NodeResp {
 	/// Approximate number of blocks waiting in the resync queue on this node
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub resync_queue_len: Option<u64>,
+	/// Erasure coded shards this node should hold and could not rebuild at its
+	/// last repair pass (blocks under-protected until they are)
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub ec_shards_missing: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
@@ -520,6 +524,20 @@ pub enum NodeRoleChangeEnum {
 pub struct LayoutParameters {
 	/// Minimum number of zones in which a data partition must be replicated
 	pub zone_redundancy: ZoneRedundancy,
+	/// Erasure coding of the shards of a stripe. In a request: absent leaves
+	/// it as it is, and a shape of 0 data and 0 parity shards turns it off. In
+	/// a response: present when the layout has it.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub erasure_coding: Option<ErasureCodingShape>,
+}
+
+#[derive(Copy, Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ErasureCodingShape {
+	/// Number of data shards, `k`, at least 2
+	pub data_shards: u8,
+	/// Number of parity shards, `m`: the stripe survives the loss of this many
+	pub parity_shards: u8,
 }
 
 #[derive(Copy, Debug, Clone, Serialize, Deserialize, ToSchema)]
@@ -956,6 +974,149 @@ pub struct GetBucketInfoResponse {
 	pub unfinished_multipart_upload_bytes: i64,
 	/// Quotas that apply to this bucket
 	pub quotas: ApiBucketQuotas,
+	/// Default checksum algorithms computed on ingest for objects in this bucket
+	#[serde(default, skip_serializing_if = "Vec::is_empty")]
+	pub default_checksum_algos: Vec<String>,
+	/// Whether identical overwrites skip sending the data to storage nodes
+	#[serde(default)]
+	pub cas_dedup_overwrite: bool,
+	/// Checksum algorithms for which an unmaterialized secondary hash index is maintained
+	#[serde(default, skip_serializing_if = "Vec::is_empty")]
+	pub hash_index_algos: Vec<String>,
+	/// Per-bucket Zstd compression level override (omitted when using global config)
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub compression_level: Option<ApiCompressionLevel>,
+	/// Per-bucket chunking mode (omitted when using default Fixed chunking)
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub chunking_mode: Option<ApiChunkingMode>,
+	/// How the blocks of new objects are stored (omitted when replicated)
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub storage_policy: Option<ApiStoragePolicy>,
+}
+
+/// Per-bucket storage policy for Admin API
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(tag = "mode", rename_all = "camelCase")]
+pub enum ApiStoragePolicy {
+	/// Every block in full on each replica
+	Replicated,
+	/// Reed-Solomon shards on distinct nodes; blocks under `minBlockSize`
+	/// stay replicated. The cluster layout must have the same shape
+	/// (`garage layout config --erasure-coding`).
+	#[serde(rename_all = "camelCase")]
+	ErasureCoded {
+		data_shards: u8,
+		parity_shards: u8,
+		#[serde(default = "default_ec_min_block_size")]
+		min_block_size: u32,
+	},
+}
+
+fn default_ec_min_block_size() -> u32 {
+	65_536
+}
+
+/// Per-bucket compression level override for Admin API
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ApiCompressionLevel {
+	/// Use global node `compression_level` configuration
+	Default,
+	/// Force uncompressed block storage
+	None,
+	/// Override Zstd compression level
+	Level(i32),
+}
+
+/// The schema of what is actually sent, which a derived one would not describe
+impl utoipa::PartialSchema for ApiCompressionLevel {
+	fn schema() -> utoipa::openapi::RefOr<utoipa::openapi::schema::Schema> {
+		use utoipa::openapi::schema::{ObjectBuilder, OneOfBuilder, Type};
+
+		OneOfBuilder::new()
+			.item(
+				ObjectBuilder::new()
+					.schema_type(Type::String)
+					.enum_values(Some(["default", "none"])),
+			)
+			.item(
+				ObjectBuilder::new()
+					.schema_type(Type::Integer)
+					.minimum(Some(-99))
+					.maximum(Some(22)),
+			)
+			.description(Some("Per-bucket compression level override"))
+			.into()
+	}
+}
+
+impl ToSchema for ApiCompressionLevel {}
+
+impl Serialize for ApiCompressionLevel {
+	fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+		match self {
+			Self::Default => serializer.serialize_str("default"),
+			Self::None => serializer.serialize_str("none"),
+			Self::Level(lvl) => serializer.serialize_i32(*lvl),
+		}
+	}
+}
+
+impl<'de> Deserialize<'de> for ApiCompressionLevel {
+	fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+		struct Visitor;
+		impl<'de> serde::de::Visitor<'de> for Visitor {
+			type Value = ApiCompressionLevel;
+			fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+				f.write_str("\"default\", \"none\", or an integer compression level")
+			}
+			fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Self::Value, E> {
+				if v.eq_ignore_ascii_case("default") || v.eq_ignore_ascii_case("global") {
+					Ok(ApiCompressionLevel::Default)
+				} else if v.eq_ignore_ascii_case("none") {
+					Ok(ApiCompressionLevel::None)
+				} else {
+					Err(E::custom(format!("invalid compressionLevel: {v}")))
+				}
+			}
+			fn visit_i64<E: serde::de::Error>(self, v: i64) -> Result<Self::Value, E> {
+				i32::try_from(v)
+					.map(ApiCompressionLevel::Level)
+					.map_err(|_| E::custom("compressionLevel out of i32 range"))
+			}
+			fn visit_u64<E: serde::de::Error>(self, v: u64) -> Result<Self::Value, E> {
+				i32::try_from(v)
+					.map(ApiCompressionLevel::Level)
+					.map_err(|_| E::custom("compressionLevel out of i32 range"))
+			}
+		}
+		deserializer.deserialize_any(Visitor)
+	}
+}
+
+fn default_fastcdc_min_size() -> usize {
+	garage_model::bucket_table::ChunkingMode::DEFAULT_FASTCDC_MIN_SIZE
+}
+fn default_fastcdc_avg_size() -> usize {
+	garage_model::bucket_table::ChunkingMode::DEFAULT_FASTCDC_AVG_SIZE
+}
+fn default_fastcdc_max_size() -> usize {
+	garage_model::bucket_table::ChunkingMode::DEFAULT_FASTCDC_MAX_SIZE
+}
+
+/// Per-bucket chunking mode for Admin API
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(tag = "mode", rename_all = "camelCase")]
+pub enum ApiChunkingMode {
+	Fixed,
+	#[serde(rename_all = "camelCase")]
+	FastCdc {
+		#[serde(default = "default_fastcdc_min_size")]
+		min_size: usize,
+		#[serde(default = "default_fastcdc_avg_size")]
+		avg_size: usize,
+		#[serde(default = "default_fastcdc_max_size")]
+		max_size: usize,
+	},
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
@@ -1029,6 +1190,20 @@ pub struct UpdateBucketRequestBody {
 	pub cors_rules: Option<Vec<xml::cors::CorsRule>>,
 	#[serde(default)]
 	pub lifecycle_rules: Option<Vec<xml::lifecycle::LifecycleRule>>,
+	/// Default checksum algorithms computed on ingest for objects in this bucket
+	#[serde(default)]
+	pub default_checksum_algos: Option<Vec<String>>,
+	/// Checksum algorithms for which an unmaterialized secondary hash index is maintained
+	#[serde(default)]
+	pub hash_index_algos: Option<Vec<String>>,
+	#[serde(default)]
+	pub compression_level: Option<ApiCompressionLevel>,
+	#[serde(default)]
+	pub chunking_mode: Option<ApiChunkingMode>,
+	#[serde(default)]
+	pub cas_dedup_overwrite: Option<bool>,
+	#[serde(default)]
+	pub storage_policy: Option<ApiStoragePolicy>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
@@ -1351,6 +1526,7 @@ pub enum RepairType {
 	Scrub(ScrubCommand),
 	Aliases,
 	ClearResyncQueue,
+	HashIndex,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]

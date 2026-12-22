@@ -38,7 +38,7 @@ async fn handle_delete_internal(ctx: &ReqCtx, key: &str) -> Result<(Uuid, Uuid),
 		}
 	};
 
-	let object = Object::new(
+	let new_object = Object::new(
 		*bucket_id,
 		key.into(),
 		vec![ObjectVersion {
@@ -48,7 +48,8 @@ async fn handle_delete_internal(ctx: &ReqCtx, key: &str) -> Result<(Uuid, Uuid),
 		}],
 	);
 
-	garage.object_table.insert(&object).await?;
+	garage.object_table.insert(&new_object).await?;
+	crate::hash_index::tombstone_object_versions(ctx, &object).await;
 
 	Ok((deleted_version, del_uuid))
 }

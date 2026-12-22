@@ -15,9 +15,28 @@ fn make_object(mut versions: Vec<ObjectVersion>) -> Object {
 	res
 }
 
+/// A version is identified by its uuid and timestamp, which a client cannot
+/// choose: two replicas never hold different contents under the same pair.
+/// Keep the first one seen, so that all three inputs agree.
+fn canonical(
+	inputs: (Vec<ObjectVersion>, Vec<ObjectVersion>, Vec<ObjectVersion>),
+) -> (Vec<ObjectVersion>, Vec<ObjectVersion>, Vec<ObjectVersion>) {
+	let mut seen: std::collections::HashMap<_, ObjectVersion> = Default::default();
+	let mut fix = |versions: Vec<ObjectVersion>| -> Vec<ObjectVersion> {
+		versions
+			.into_iter()
+			.map(|v| seen.entry((v.timestamp, v.uuid)).or_insert(v).clone())
+			.collect()
+	};
+	let v1 = fix(inputs.0);
+	let v2 = fix(inputs.1);
+	let v3 = fix(inputs.2);
+	(v1, v2, v3)
+}
+
 fuzz_target!(
 	|inputs: (Vec<ObjectVersion>, Vec<ObjectVersion>, Vec<ObjectVersion>)| {
-		let (v1, v2, v3) = inputs;
+		let (v1, v2, v3) = canonical(inputs);
 		let a = make_object(v1);
 		let b = make_object(v2);
 		let c = make_object(v3);

@@ -21,6 +21,8 @@ impl LayoutVersion {
 		// possible value will be used depending on the cluster topology
 		let parameters = LayoutParameters {
 			zone_redundancy: ZoneRedundancy::Maximum,
+			ec_data_shards: 0,
+			ec_parity_shards: 0,
 		};
 
 		LayoutVersion {
@@ -31,7 +33,121 @@ impl LayoutVersion {
 			node_id_vec: Vec::new(),
 			nongateway_node_count: 0,
 			ring_assignment_data: Vec::new(),
+			ec_data_shards: 0,
+			ec_parity_shards: 0,
+			ec_slots: Vec::new(),
 			parameters,
+		}
+	}
+
+	// ===================== erasure coding slots ======================
+
+	/// Whether this layout assigns shard slots
+	pub fn has_ec(&self) -> bool {
+		self.ec_data_shards > 0
+	}
+
+	fn ec_width(&self) -> usize {
+		self.ec_data_shards as usize + self.ec_parity_shards as usize
+	}
+
+	fn ec_slot_index(&self, partition: usize, slot: usize) -> Option<usize> {
+		let at = 2 * (partition * self.ec_width() + slot);
+		let b = self.ec_slots.get(at..at + 2)?;
+		let idx = u16::from_be_bytes([b[0], b[1]]);
+		(idx != EC_NO_NODE).then_some(idx as usize)
+	}
+
+	/// The nodes holding the shards of the blocks of `position`, in slot
+	/// order: element `i` holds shard `i`. `None` if this layout has no
+	/// erasure coding assignment, or a slot has no node.
+	pub fn ec_nodes_of(&self, position: &Hash) -> Option<Vec<Uuid>> {
+		if !self.has_ec() {
+			return None;
+		}
+		let partition = self.partition_of(position) as usize;
+		(0..self.ec_width())
+			.map(|slot| {
+				let idx = self.ec_slot_index(partition, slot)?;
+				self.node_id_vec.get(idx).copied()
+			})
+			.collect()
+	}
+
+	/// Ask for an erasure coding assignment of `data + parity` shards (both 0
+	/// removes it) and compute it from the current nodes, keeping every slot in
+	/// place which the rules still allow. Fails, changing nothing, if the
+	/// cluster cannot hold the stripes: too few nodes or zones.
+	pub fn set_ec(&mut self, data: u8, parity: u8) -> Result<(), Error> {
+		if data == 0 && parity == 0 {
+			self.ec_data_shards = 0;
+			self.ec_parity_shards = 0;
+			self.ec_slots = Vec::new();
+			return Ok(());
+		}
+		let (k, m) = (data as usize, parity as usize);
+		let nodes = self.nongateway_nodes().to_vec();
+		let (_, zone_to_id) = self.generate_nongateway_zone_ids();
+		let candidates = nodes
+			.iter()
+			.enumerate()
+			.map(|(i, id)| super::ec_slots::Candidate {
+				id: i as u64,
+				zone: zone_to_id[self.expect_get_node_zone(id)] as u64,
+				capacity: self.expect_get_node_capacity(id),
+			})
+			.collect::<Vec<_>>();
+
+		// the previous slots, when they are for the same shape; a slot whose
+		// node left is an id which is no candidate, so it is filled again
+		let previous = if self.ec_data_shards == data && self.ec_parity_shards == parity {
+			let w = k + m;
+			Some(
+				(0..NB_PARTITIONS)
+					.map(|p| {
+						(0..w)
+							.map(|s| self.ec_slot_index(p, s).map_or(u64::MAX, |i| i as u64))
+							.collect::<Vec<_>>()
+					})
+					.collect::<Vec<_>>(),
+			)
+		} else {
+			None
+		};
+
+		let slots = super::ec_slots::assign(&candidates, NB_PARTITIONS, k, m, previous.as_ref())
+			.map_err(|e| Error::Message(e.to_string()))?;
+		let mut bytes = Vec::with_capacity(NB_PARTITIONS * (k + m) * 2);
+		for row in &slots {
+			for node in row {
+				bytes.extend_from_slice(&(*node as u16).to_be_bytes());
+			}
+		}
+		self.ec_data_shards = data;
+		self.ec_parity_shards = parity;
+		self.ec_slots = bytes;
+		Ok(())
+	}
+
+	/// Translate the slots to the new `node_id_vec`, after the nodes changed.
+	/// A slot whose node left has no node until `set_ec` runs again.
+	fn remap_ec_slots(&mut self, old_node_id_vec: &[Uuid]) {
+		if self.ec_slots.is_empty() {
+			return;
+		}
+		let new_index: HashMap<Uuid, usize> = self
+			.node_id_vec
+			.iter()
+			.enumerate()
+			.map(|(i, u)| (*u, i))
+			.collect();
+		for b in self.ec_slots.chunks_exact_mut(2) {
+			let old = u16::from_be_bytes([b[0], b[1]]);
+			let new = old_node_id_vec
+				.get(old as usize)
+				.and_then(|u| new_index.get(u))
+				.map_or(EC_NO_NODE, |i| *i as u16);
+			b.copy_from_slice(&new.to_be_bytes());
 		}
 	}
 
@@ -180,6 +296,51 @@ impl LayoutVersion {
 		}
 	}
 
+	/// The erasure coding assignment, when there is one, must hold `k + m`
+	/// distinct storage nodes per partition, at most `m` in a zone
+	fn check_ec(&self) -> Result<(), String> {
+		if !self.has_ec() {
+			if self.ec_parity_shards != 0 || !self.ec_slots.is_empty() {
+				return Err("erasure coding slots without a shard count".into());
+			}
+			return Ok(());
+		}
+		let w = self.ec_width();
+		if self.ec_slots.len() != NB_PARTITIONS * w * 2 {
+			return Err(format!(
+				"ec_slots has length {} instead of {}",
+				self.ec_slots.len(),
+				NB_PARTITIONS * w * 2
+			));
+		}
+		for p in 0..NB_PARTITIONS {
+			let mut seen = Vec::with_capacity(w);
+			let mut per_zone: HashMap<&str, usize> = HashMap::new();
+			for s in 0..w {
+				let idx = self
+					.ec_slot_index(p, s)
+					.ok_or_else(|| format!("partition {} slot {} has no node", p, s))?;
+				if idx >= self.nongateway_node_count {
+					return Err(format!("partition {} slot {}: not a storage node", p, s));
+				}
+				if seen.contains(&idx) {
+					return Err(format!("partition {} uses a node twice", p));
+				}
+				seen.push(idx);
+				let zone = self.expect_get_node_zone(&self.node_id_vec[idx]);
+				let n = per_zone.entry(zone).or_insert(0);
+				*n += 1;
+				if *n > self.ec_parity_shards as usize {
+					return Err(format!(
+						"partition {} has more than {} slots in zone `{}`",
+						p, self.ec_parity_shards, zone
+					));
+				}
+			}
+		}
+		Ok(())
+	}
+
 	/// Check a cluster layout for internal consistency
 	/// (assignment, roles, parameters, partition size)
 	/// returns true if consistent, false if error
@@ -246,6 +407,8 @@ impl LayoutVersion {
 				));
 			}
 		}
+
+		self.check_ec()?;
 
 		// Check that the nodes capacities is consistent with the stored partitions
 		let mut node_usage = vec![0; MAX_NODE_NUMBER];
@@ -385,6 +548,15 @@ impl LayoutVersion {
 		// We update the layout structure
 		self.update_ring_from_flow(id_to_zone.len(), &gflow)?;
 
+		// The shard slots follow the parameters and the nodes: recomputed on
+		// every change, keeping what can stay. If the cluster can no longer hold the stripes, the
+		// change is refused rather than leaving shards without an owner.
+		// (`set_ec(0, 0)` removes them when the parameters no longer ask)
+		self.set_ec(
+			self.parameters.ec_data_shards,
+			self.parameters.ec_parity_shards,
+		)?;
+
 		if let Err(e) = self.check() {
 			return Err(Error::Message(
 				format!("Layout check returned an error: {}\nOriginal result of computation: <<<<\n{}\n>>>>", e, stat.to_message().join("\n"))
@@ -433,6 +605,8 @@ impl LayoutVersion {
 		self.node_id_vec.clear();
 		self.node_id_vec.extend(new_non_gateway_nodes);
 		self.node_id_vec.extend(new_gateway_nodes);
+
+		self.remap_ec_slots(&old_node_id_vec);
 
 		let new_node_id_vec = &self.node_id_vec;
 

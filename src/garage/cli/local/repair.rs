@@ -41,6 +41,11 @@ pub async fn offline_repair(
 		}
 	}
 
+	#[cfg(feature = "acid-wal")]
+	if let Some(checkpointer) = garage.wal_checkpointer() {
+		checkpointer.checkpoint().await?;
+	}
+
 	info!("Repair operation finished, shutting down...");
 
 	Ok(())

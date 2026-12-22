@@ -12,6 +12,7 @@ readme = "../../README.md"
 path = "lib.rs"
 
 [dependencies]
+garage_failpoint.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
 
@@ -24,7 +25,10 @@ r2d2_sqlite = { workspace = true, optional = true }
 fjall = { workspace = true, optional = true }
 parking_lot = { workspace = true, optional = true }
 
+garage_wal = { workspace = true, optional = true }
+
 [dev-dependencies]
+garage_failpoint = { workspace = true, features = ["enabled"] }
 mktemp.workspace = true
 
 [features]
@@ -33,6 +37,7 @@ bundled-libs = ["rusqlite?/bundled"]
 lmdb = ["heed"]
 fjall = ["dep:fjall", "dep:parking_lot"]
 sqlite = ["rusqlite", "r2d2", "r2d2_sqlite"]
+acid-wal = ["dep:garage_wal"]
 
 [lints]
 workspace = true

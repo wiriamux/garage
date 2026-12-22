@@ -578,7 +578,7 @@ pub(crate) mod v1 {
 		/// thread while migrating a non-empty v1 queue. On the LMDB backend, opening
 		/// those extra transactions while the iterator's read transaction was still
 		/// alive produced:
-		/// "LMDB: MDB_BAD_RSLOT: Invalid reuse of reader locktable slot"
+		/// `LMDB: MDB_BAD_RSLOT: Invalid reuse of reader locktable slot`
 		///
 		/// This only reproduces against a real LMDB-backed `Db`, since the bug is
 		/// specific to how the `heed`/LMDB backend hands out reader-lock-table slots

@@ -116,24 +116,40 @@ impl ClientConn {
 
 		tokio::spawn(async move {
 			let debug_name_2 = debug_name.clone();
-			let send_future = tokio::spawn(conn.clone().send_loop(query_recv, write, debug_name_2));
+			let mut send_future =
+				tokio::spawn(conn.clone().send_loop(query_recv, write, debug_name_2));
 
 			let conn2 = conn.clone();
-			let recv_future = tokio::spawn(async move {
+			let mut recv_future = tokio::spawn(async move {
 				select! {
 					r = conn2.recv_loop(read, debug_name) => r,
 					_ = await_exit(stop_recv_loop_recv) => Ok(())
 				}
 			});
 
-			send_future.await.log_err("ClientConn send_loop");
+			select! {
+				sent = &mut send_future => {
+					sent.log_err("ClientConn send_loop");
 
-			// FIXME: should do here: wait for inflight requests to all have their response
-			stop_recv_loop
-				.send(true)
-				.log_err("ClientConn send true to stop_recv_loop");
+					// FIXME: should do here: wait for inflight requests to all have their response
+					stop_recv_loop
+						.send(true)
+						.log_err("ClientConn send true to stop_recv_loop");
 
-			recv_future.await.log_err("ClientConn recv_loop");
+					recv_future.await.log_err("ClientConn recv_loop");
+				}
+				received = &mut recv_future => {
+					// Nothing more can be received, typically because the peer
+					// closed the connection: deregister it now, not at the next
+					// request, which would be lost. The send loop has to be
+					// aborted, as it would wait for the requests in flight,
+					// which themselves wait for an answer.
+					received.log_err("ClientConn recv_loop");
+					conn.close();
+					send_future.abort();
+					let _ = send_future.await;
+				}
+			}
 
 			// Make sure we don't wait on any more requests that won't
 			// have a response

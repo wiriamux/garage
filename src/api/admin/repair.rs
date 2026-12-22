@@ -18,6 +18,7 @@ use garage_block::repair::ScrubWorkerCommand;
 
 use garage_model::garage::Garage;
 use garage_model::s3::block_ref_table::*;
+use garage_model::s3::hash_index_table::HashIndexEntry;
 use garage_model::s3::mpu_table::*;
 use garage_model::s3::object_table::*;
 use garage_model::s3::version_table::*;
@@ -44,7 +45,13 @@ impl RequestHandler for LocalLaunchRepairOperationRequest {
 				garage.object_table.syncer.add_full_sync()?;
 				garage.version_table.syncer.add_full_sync()?;
 				garage.block_ref_table.syncer.add_full_sync()?;
+				garage.ec_block_ref_table.syncer.add_full_sync()?;
 				garage.key_table.syncer.add_full_sync()?;
+				garage.hash_index_table.syncer.add_full_sync()?;
+			}
+			RepairType::HashIndex => {
+				info!("Adding existing objects to the hash index");
+				bg.spawn_worker(TableRepairWorker::new(garage.clone(), RepairHashIndex));
 			}
 			RepairType::Versions => {
 				info!("Repairing the versions table");
@@ -80,6 +87,14 @@ impl RequestHandler for LocalLaunchRepairOperationRequest {
 					ScrubCommand::Resume => ScrubWorkerCommand::Resume,
 					ScrubCommand::Cancel => ScrubWorkerCommand::Cancel,
 				};
+				// the shard files of erasure coded blocks are scrubbed too
+				let shard_scrub = &garage.block_manager.shard_scrub;
+				match &cmd {
+					ScrubWorkerCommand::Start => shard_scrub.start(),
+					ScrubWorkerCommand::Pause(d) => shard_scrub.pause(*d),
+					ScrubWorkerCommand::Resume => shard_scrub.resume(),
+					ScrubWorkerCommand::Cancel => shard_scrub.cancel(),
+				}
 				info!("Sending command to scrub worker: {:?}", cmd);
 				garage.block_manager.send_scrub_command(cmd).await?;
 			}
@@ -230,6 +245,59 @@ impl TableRepair for RepairVersions {
 		}
 
 		Ok(false)
+	}
+}
+
+// ----
+
+/// Index the objects written before their bucket had `hashIndexAlgos` set, using
+/// the digests stored with them. Objects without a stored digest of an indexed
+/// algorithm are left out: their content is not read.
+struct RepairHashIndex;
+
+impl TableRepair for RepairHashIndex {
+	type T = ObjectTable;
+
+	fn table(garage: &Garage) -> &Table<Self::T, TableShardedReplication> {
+		&garage.object_table
+	}
+
+	async fn process(&mut self, garage: &Garage, object: Object) -> Result<bool, GarageError> {
+		let bucket = garage
+			.bucket_table
+			.get(&EmptyKey, &object.bucket_id)
+			.await?;
+		let Some(params) = bucket.as_ref().and_then(|b| b.params()) else {
+			return Ok(false);
+		};
+		if params.hash_index_algos().is_empty() {
+			return Ok(false);
+		}
+
+		let mut entries = vec![];
+		for version in object.versions() {
+			let meta = match &version.state {
+				ObjectVersionState::Complete(
+					ObjectVersionData::Inline(meta, _) | ObjectVersionData::FirstBlock(meta, _),
+				) => meta,
+				_ => continue,
+			};
+			// Empty for encrypted objects, which are not indexed
+			entries.extend(HashIndexEntry::build_for_version(
+				object.bucket_id,
+				params.hash_index_algos(),
+				version.uuid,
+				&object.key,
+				meta.size,
+				&meta.content_digests(),
+				false,
+			));
+		}
+		if entries.is_empty() {
+			return Ok(false);
+		}
+		garage.hash_index_table.insert_many(entries).await?;
+		Ok(true)
 	}
 }
 

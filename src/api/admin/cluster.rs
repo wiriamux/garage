@@ -53,6 +53,7 @@ impl RequestHandler for GetClusterStatusRequest {
 							}
 						}),
 						resync_queue_len: i.status.resync_queue_len,
+						ec_shards_missing: i.status.ec_shards_missing,
 						..Default::default()
 					},
 				)

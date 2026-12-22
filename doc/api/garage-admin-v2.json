@@ -1898,6 +1898,120 @@
           }
         }
       },
+      "ApiChunkingMode": {
+        "oneOf": [
+          {
+            "type": "object",
+            "required": [
+              "mode"
+            ],
+            "properties": {
+              "mode": {
+                "type": "string",
+                "enum": [
+                  "fixed"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "required": [
+              "mode"
+            ],
+            "properties": {
+              "avgSize": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "maxSize": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "minSize": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "mode": {
+                "type": "string",
+                "enum": [
+                  "fastCdc"
+                ]
+              }
+            }
+          }
+        ],
+        "description": "Per-bucket chunking mode for Admin API"
+      },
+      "ApiCompressionLevel": {
+        "oneOf": [
+          {
+            "type": "string",
+            "enum": [
+              "default",
+              "none"
+            ]
+          },
+          {
+            "type": "integer",
+            "maximum": 22,
+            "minimum": -99
+          }
+        ],
+        "description": "Per-bucket compression level override"
+      },
+      "ApiStoragePolicy": {
+        "oneOf": [
+          {
+            "type": "object",
+            "description": "Every block in full on each replica",
+            "required": [
+              "mode"
+            ],
+            "properties": {
+              "mode": {
+                "type": "string",
+                "enum": [
+                  "replicated"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "Reed-Solomon shards on distinct nodes; blocks under `minBlockSize`\nstay replicated. The cluster layout must have the same shape\n(`garage layout config --erasure-coding`).",
+            "required": [
+              "dataShards",
+              "parityShards",
+              "mode"
+            ],
+            "properties": {
+              "dataShards": {
+                "type": "integer",
+                "format": "int32",
+                "minimum": 0
+              },
+              "minBlockSize": {
+                "type": "integer",
+                "format": "int32",
+                "minimum": 0
+              },
+              "mode": {
+                "type": "string",
+                "enum": [
+                  "erasureCoded"
+                ]
+              },
+              "parityShards": {
+                "type": "integer",
+                "format": "int32",
+                "minimum": 0
+              }
+            }
+          }
+        ],
+        "description": "Per-bucket storage policy for Admin API"
+      },
       "ApplyClusterLayoutRequest": {
         "type": "object",
         "required": [
@@ -2573,6 +2687,27 @@
       "DenyBucketKeyResponse": {
         "$ref": "#/components/schemas/GetBucketInfoResponse"
       },
+      "ErasureCodingShape": {
+        "type": "object",
+        "required": [
+          "dataShards",
+          "parityShards"
+        ],
+        "properties": {
+          "dataShards": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Number of data shards, `k`, at least 2",
+            "minimum": 0
+          },
+          "parityShards": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Number of parity shards, `m`: the stripe survives the loss of this many",
+            "minimum": 0
+          }
+        }
+      },
       "FreeSpaceResp": {
         "type": "object",
         "required": [
@@ -2690,6 +2825,32 @@
             "format": "int64",
             "description": "Total number of bytes used by objects in this bucket"
           },
+          "casDedupOverwrite": {
+            "type": "boolean",
+            "description": "Whether identical overwrites skip sending the data to storage nodes"
+          },
+          "chunkingMode": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/ApiChunkingMode",
+                "description": "Per-bucket chunking mode (omitted when using default Fixed chunking)"
+              }
+            ]
+          },
+          "compressionLevel": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/ApiCompressionLevel",
+                "description": "Per-bucket Zstd compression level override (omitted when using global config)"
+              }
+            ]
+          },
           "corsRules": {
             "type": [
               "array",
@@ -2705,12 +2866,26 @@
             "format": "date-time",
             "description": "Bucket creation date"
           },
+          "defaultChecksumAlgos": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Default checksum algorithms computed on ingest for objects in this bucket"
+          },
           "globalAliases": {
             "type": "array",
             "items": {
               "type": "string"
             },
             "description": "List of global aliases for this bucket"
+          },
+          "hashIndexAlgos": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Checksum algorithms for which an unmaterialized secondary hash index is maintained"
           },
           "id": {
             "type": "string",
@@ -2741,6 +2916,17 @@
           "quotas": {
             "$ref": "#/components/schemas/ApiBucketQuotas",
             "description": "Quotas that apply to this bucket"
+          },
+          "storagePolicy": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/ApiStoragePolicy",
+                "description": "How the blocks of new objects are stored (omitted when replicated)"
+              }
+            ]
           },
           "unfinishedMultipartUploadBytes": {
             "type": "integer",
@@ -3352,6 +3538,17 @@
           "zoneRedundancy"
         ],
         "properties": {
+          "erasureCoding": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/ErasureCodingShape",
+                "description": "Erasure coding of the shards of a stripe. In a request: absent leaves\nit as it is, and a shape of 0 data and 0 parity shards turns it off. In\na response: present when the layout has it."
+              }
+            ]
+          },
           "zoneRedundancy": {
             "$ref": "#/components/schemas/ZoneRedundancy",
             "description": "Minimum number of zones in which a data partition must be replicated"
@@ -4477,6 +4674,15 @@
             "type": "boolean",
             "description": "Whether this node is part of an older layout version and is draining data."
           },
+          "ecShardsMissing": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Erasure coded shards this node should hold and could not rebuild at its\nlast repair pass (blocks under-protected until they are)",
+            "minimum": 0
+          },
           "garageVersion": {
             "type": [
               "string",
@@ -4807,6 +5013,12 @@
             "enum": [
               "clearResyncQueue"
             ]
+          },
+          {
+            "type": "string",
+            "enum": [
+              "hashIndex"
+            ]
           }
         ]
       },
@@ -4862,6 +5074,32 @@
       "UpdateBucketRequestBody": {
         "type": "object",
         "properties": {
+          "casDedupOverwrite": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "chunkingMode": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/ApiChunkingMode"
+              }
+            ]
+          },
+          "compressionLevel": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/ApiCompressionLevel"
+              }
+            ]
+          },
           "corsRules": {
             "type": [
               "array",
@@ -4870,6 +5108,26 @@
             "items": {
               "$ref": "#/components/schemas/cors.Rule"
             }
+          },
+          "defaultChecksumAlgos": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "string"
+            },
+            "description": "Default checksum algorithms computed on ingest for objects in this bucket"
+          },
+          "hashIndexAlgos": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "string"
+            },
+            "description": "Checksum algorithms for which an unmaterialized secondary hash index is maintained"
           },
           "lifecycleRules": {
             "type": [
@@ -4887,6 +5145,16 @@
               },
               {
                 "$ref": "#/components/schemas/ApiBucketQuotas"
+              }
+            ]
+          },
+          "storagePolicy": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/ApiStoragePolicy"
               }
             ]
           },

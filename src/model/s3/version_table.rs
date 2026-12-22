@@ -58,6 +58,19 @@ mod v08 {
 		pub hash: Hash,
 		/// Size of the block, before any kind of compression or encryption
 		pub size: u64,
+		/// Byte offset within the physical block where this virtual extent starts.
+		/// `None` means `0` (full block or prefix starting at byte 0).
+		#[serde(default, skip_serializing_if = "Option::is_none")]
+		pub block_offset: Option<u64>,
+		/// The erasure coding scheme the block is stored under
+		/// (`Scheme::id`); 0, the default and not stored, is replication
+		/// (`docs/adr/ADR-003-erasure-coding.md`, section 2)
+		#[serde(default, skip_serializing_if = "is_replicated")]
+		pub scheme_id: u16,
+	}
+
+	fn is_replicated(scheme_id: &u16) -> bool {
+		*scheme_id == 0
 	}
 
 	impl garage_util::migrate::InitialFormat for Version {}
@@ -124,7 +137,54 @@ pub(crate) mod v09 {
 	}
 }
 
-pub use v09::*;
+/// Fork format. Blocks may start inside a physical block (`block_offset`), which
+/// older binaries would ignore and serve the wrong bytes: the distinct version
+/// marker makes them refuse the record.
+mod v3 {
+	use garage_util::crdt;
+	use garage_util::data::Uuid;
+	use serde::{Deserialize, Serialize};
+
+	use super::v09;
+	pub use v09::{VersionBacklink, VersionBlock, VersionBlockKey};
+
+	/// A version of an object
+	#[derive(PartialEq, Eq, Clone, Debug, Serialize, Deserialize)]
+	pub struct Version {
+		/// UUID of the version, used as partition key
+		pub uuid: Uuid,
+
+		// Actual data: the blocks for this version
+		// In the case of a multipart upload, also store the etags
+		// of individual parts and check them when doing CompleteMultipartUpload
+		/// Is this version deleted
+		pub deleted: crdt::Bool,
+		/// list of blocks of data composing the version
+		pub blocks: crdt::Map<VersionBlockKey, VersionBlock>,
+
+		// Back link to owner of this version (either an object or a multipart
+		// upload), used to find whether it has been deleted and this version
+		// should in turn be deleted (see versions repair procedure)
+		pub backlink: VersionBacklink,
+	}
+
+	impl garage_util::migrate::Migrate for Version {
+		const VERSION_MARKER: &'static [u8] = b"GwF1s3v";
+
+		type Previous = v09::Version;
+
+		fn migrate(old: v09::Version) -> Version {
+			Version {
+				uuid: old.uuid,
+				deleted: old.deleted,
+				blocks: old.blocks,
+				backlink: old.backlink,
+			}
+		}
+	}
+}
+
+pub use v3::*;
 
 impl Version {
 	pub fn new(uuid: Uuid, backlink: VersionBacklink, deleted: bool) -> Self {
@@ -198,6 +258,12 @@ impl Crdt for Version {
 
 pub struct VersionTable {
 	pub block_ref_table: Arc<Table<BlockRefTable, TableShardedReplication>>,
+	pub ec_block_ref_table: Arc<
+		Table<
+			crate::s3::ec_block_ref_table::EcBlockRefTable,
+			garage_table::replication::TableEcReplication,
+		>,
+	>,
 }
 
 impl TableSchema for VersionTable {
@@ -217,15 +283,21 @@ impl TableSchema for VersionTable {
 		if let (Some(old_v), Some(new_v)) = (old, new) {
 			// Propagate deletion of version blocks
 			if new_v.deleted.get() && !old_v.deleted.get() {
-				let deleted_block_refs = old_v.blocks.items().iter().map(|(_k, vb)| BlockRef {
-					block: vb.hash,
-					version: old_v.uuid,
-					deleted: true.into(),
-				});
-				for block_ref in deleted_block_refs {
+				let (plain, coded) = crate::s3::ec_block_ref_table::split_refs(
+					old_v.uuid,
+					old_v.blocks.items().iter().map(|(_k, vb)| vb),
+					true,
+				);
+				for block_ref in plain {
 					let res = self.block_ref_table.queue_insert(tx, &block_ref);
 					if let Err(e) = db::unabort(res)? {
 						error!("Unable to enqueue block ref deletion propagation: {}. A repair will be needed.", e);
+					}
+				}
+				for block_ref in coded {
+					let res = self.ec_block_ref_table.queue_insert(tx, &block_ref);
+					if let Err(e) = db::unabort(res)? {
+						error!("Unable to enqueue erasure coded block ref deletion propagation: {}. A repair will be needed.", e);
 					}
 				}
 			}
@@ -236,5 +308,92 @@ impl TableSchema for VersionTable {
 
 	fn matches_filter(entry: &Self::E, filter: &Self::Filter) -> bool {
 		filter.apply(entry.deleted.get())
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+	use serde::{Deserialize, Serialize};
+
+	#[derive(PartialEq, Eq, Clone, Copy, Debug, Serialize, Deserialize)]
+	struct LegacyVersionBlock {
+		pub hash: Hash,
+		pub size: u64,
+	}
+
+	#[test]
+	fn versions_migrate_and_old_readers_refuse_the_new_format() {
+		use garage_util::migrate::Migrate;
+
+		let old = v09::Version {
+			uuid: Uuid::from([1; 32]),
+			deleted: false.into(),
+			blocks: Default::default(),
+			backlink: VersionBacklink::MultipartUpload {
+				upload_id: Uuid::from([2; 32]),
+			},
+		};
+		let new = Version::decode(&old.encode().unwrap()).unwrap();
+		assert_eq!(new.backlink, old.backlink);
+		let bytes = new.encode().unwrap();
+		assert_eq!(Version::decode(&bytes).unwrap(), new);
+		assert!(v09::Version::decode(&bytes).is_none());
+	}
+
+	#[test]
+	fn legacy_version_block_decodes_cleanly() {
+		use garage_util::encode::{nonversioned_decode, nonversioned_encode};
+
+		let hash = Hash::from([0x42u8; 32]);
+		let legacy = LegacyVersionBlock { hash, size: 65536 };
+
+		let buf = nonversioned_encode(&legacy).unwrap();
+		let decoded: VersionBlock = nonversioned_decode(&buf).unwrap();
+		assert_eq!(
+			decoded,
+			VersionBlock {
+				hash,
+				size: 65536,
+				block_offset: None,
+				scheme_id: 0,
+			}
+		);
+
+		// Verify block_offset: None serializes identically to legacy (omitted)
+		let new_buf = nonversioned_encode(&decoded).unwrap();
+		assert_eq!(buf, new_buf);
+
+		// Verify Some(offset) round-trips
+		let with_offset = VersionBlock {
+			hash,
+			size: 1024,
+			block_offset: Some(4096),
+			scheme_id: 0,
+		};
+		let off_buf = nonversioned_encode(&with_offset).unwrap();
+		let decoded_off: VersionBlock = nonversioned_decode(&off_buf).unwrap();
+		assert_eq!(decoded_off, with_offset);
+
+		// a block under a scheme records it, and says nothing when replicated
+		let erasure = VersionBlock {
+			scheme_id: 0x0402,
+			..with_offset
+		};
+		let ec_buf = nonversioned_encode(&erasure).unwrap();
+		assert_ne!(ec_buf, off_buf);
+		assert_eq!(
+			nonversioned_decode::<VersionBlock>(&ec_buf).unwrap(),
+			erasure
+		);
+		assert_eq!(
+			nonversioned_encode(&VersionBlock {
+				scheme_id: 0,
+				..erasure
+			})
+			.unwrap(),
+			off_buf,
+			"a replicated block encodes exactly as before the field existed"
+		);
 	}
 }

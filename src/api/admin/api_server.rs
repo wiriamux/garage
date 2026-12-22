@@ -32,6 +32,8 @@ use crate::RequestHandler;
 pub const ADMIN_RPC_PATH: &str = "garage_api/admin/rpc.rs/Rpc";
 
 #[derive(Debug, Serialize, Deserialize)]
+// Short-lived RPC message: boxing would not change the encoding, only add noise
+#[allow(clippy::large_enum_variant)]
 pub enum AdminRpc {
 	Proxy(AdminApiRequest),
 	Internal(LocalAdminApiRequest),

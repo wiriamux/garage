@@ -7,12 +7,17 @@ pub mod fjall_adapter;
 pub mod lmdb_adapter;
 #[cfg(feature = "sqlite")]
 pub mod sqlite_adapter;
+#[cfg(feature = "acid-wal")]
+pub mod wal_adapter;
 
 pub mod open;
 pub mod typed;
+pub mod wal_meta;
 
 #[cfg(test)]
 pub mod test;
+#[cfg(test)]
+mod test_wal;
 
 use core::ops::{Bound, RangeBounds};
 
@@ -200,6 +205,10 @@ impl Db {
 
 	pub fn snapshot(&self, path: &Path) -> DbResult<()> {
 		self.0.snapshot(path)
+	}
+
+	pub fn sync_checkpoint(&self) -> DbResult<()> {
+		self.0.sync_checkpoint()
 	}
 
 	pub fn import(&self, other: &Db) -> Result<()> {
@@ -411,6 +420,7 @@ pub(crate) trait IDb: Send + Sync {
 	fn open_tree(&self, name: &str) -> DbResult<usize>;
 	fn list_trees(&self) -> DbResult<Vec<String>>;
 	fn snapshot(&self, path: &Path) -> DbResult<()>;
+	fn sync_checkpoint(&self) -> DbResult<()>;
 
 	fn get(&self, tree: usize, key: &[u8]) -> DbResult<Option<Value>>;
 	fn approximate_len(&self, tree: usize) -> DbResult<usize>;

@@ -11,7 +11,7 @@ use fjall::{
 };
 
 use crate::{
-	open::{Engine, OpenOpt},
+	open::{Engine, FsyncMode, OpenOpt},
 	Db, DbError, DbResult, Error, IDb, ITx, ITxFn, OnCommit, TxError, TxFnResult, TxOpError,
 	TxResult, TxValueIter, Value, ValueIter,
 };
@@ -22,17 +22,16 @@ pub use fjall;
 
 pub(crate) fn open_db(path: &Path, opt: &OpenOpt) -> DbResult<Db> {
 	info!("Opening Fjall database at: {}", path.display());
-	if opt.fsync {
-		return Err(DbError(
-			"metadata_fsync is not supported with the Fjall database engine".into(),
-		));
-	}
 	let mut config = fjall::Config::new(path);
 	if let Some(block_cache_size) = opt.fjall_block_cache_size {
 		config = config.cache_size(block_cache_size as u64);
 	}
 	let keyspace = config.open_transactional()?;
-	Ok(FjallDb::init(keyspace))
+	Ok(FjallDb::build(
+		keyspace,
+		opt.fsync,
+		Some(path.to_path_buf()),
+	))
 }
 
 // -- err
@@ -61,22 +60,67 @@ impl From<fjall::Error> for TxOpError {
 	}
 }
 
+/// Fsync a directory and every directory below it
+fn sync_directories(root: &Path) -> std::io::Result<()> {
+	let mut stack = vec![root.to_path_buf()];
+	while let Some(dir) = stack.pop() {
+		let synced = std::fs::read_dir(&dir).and_then(|entries| {
+			for entry in entries {
+				let entry = entry?;
+				if entry.file_type()?.is_dir() {
+					stack.push(entry.path());
+				}
+			}
+			std::fs::File::open(&dir)?.sync_all()
+		});
+		match synced {
+			// compaction may remove a directory under our feet
+			Err(e) if e.kind() == std::io::ErrorKind::NotFound && dir != root => (),
+			res => res?,
+		}
+	}
+	Ok(())
+}
+
 // -- db
 
 pub struct FjallDb {
 	keyspace: TransactionalKeyspace,
 	trees: RwLock<Vec<(String, TransactionalPartitionHandle)>>,
+	fsync: FsyncMode,
+	/// Where the keyspace is, when opened from a path
+	path: Option<std::path::PathBuf>,
 }
 
 type ByteRefRangeBound<'r> = (Bound<&'r [u8]>, Bound<&'r [u8]>);
 
 impl FjallDb {
-	pub fn init(keyspace: TransactionalKeyspace) -> Db {
+	pub fn init(keyspace: TransactionalKeyspace, fsync: FsyncMode) -> Db {
+		Self::build(keyspace, fsync, None)
+	}
+
+	fn build(
+		keyspace: TransactionalKeyspace,
+		fsync: FsyncMode,
+		path: Option<std::path::PathBuf>,
+	) -> Db {
 		let s = Self {
 			keyspace,
 			trees: RwLock::new(Vec::new()),
+			fsync,
+			path,
 		};
 		Db(Arc::new(s))
+	}
+
+	fn persist_after_commit(&self) -> DbResult<()> {
+		garage_failpoint::hit("fjall.persist").map_err(DbError::from)?;
+		match self.fsync {
+			FsyncMode::Full => self.keyspace.persist(PersistMode::SyncAll)?,
+			FsyncMode::Normal => self.keyspace.persist(PersistMode::Buffer)?,
+			FsyncMode::Off => (),
+		}
+		Ok(())
 	}
 
 	fn get_tree(
@@ -142,6 +186,16 @@ impl IDb for FjallDb {
 		Ok(())
 	}
 
+	fn sync_checkpoint(&self) -> DbResult<()> {
+		self.keyspace.persist(PersistMode::SyncAll)?;
+		// fjall does not sync every directory in which it creates entries, for
+		// instance not the one holding the partitions
+		if let Some(path) = &self.path {
+			sync_directories(path)?;
+		}
+		Ok(())
+	}
+
 	// ----
 
 	fn get(&self, tree_idx: usize, key: &[u8]) -> DbResult<Option<Value>> {
@@ -169,6 +223,7 @@ impl IDb for FjallDb {
 		let mut tx = self.keyspace.write_tx();
 		tx.insert(&tree, key, value);
 		tx.commit()?;
+		self.persist_after_commit()?;
 		Ok(())
 	}
 
@@ -177,6 +232,7 @@ impl IDb for FjallDb {
 		let mut tx = self.keyspace.write_tx();
 		tx.remove(&tree, key);
 		tx.commit()?;
+		self.persist_after_commit()?;
 		Ok(())
 	}
 
@@ -193,6 +249,7 @@ impl IDb for FjallDb {
 			.keyspace
 			.open_partition(&name, PartitionCreateOptions::default())?;
 		trees.insert(tree_idx, (name, tree));
+		self.persist_after_commit()?;
 
 		Ok(())
 	}
@@ -250,6 +307,11 @@ impl IDb for FjallDb {
 		match res {
 			TxFnResult::Ok(on_commit) => {
 				tx.tx.commit().map_err(Error::from).map_err(TxError::Db)?;
+				if let Err(e) = self.persist_after_commit() {
+					// The transaction is committed: its hooks have to run
+					on_commit.into_iter().for_each(|f| f());
+					return Err(TxError::Db(e.into()));
+				}
 				Ok(on_commit)
 			}
 			TxFnResult::Abort => {

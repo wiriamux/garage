@@ -310,11 +310,12 @@ impl EncryptionParams {
 		&self,
 		garage: &Garage,
 		hash: &Hash,
+		scheme_id: u16,
 		order: Option<OrderTag>,
 	) -> Result<ByteStream, GarageError> {
 		let raw_block = garage
 			.block_manager
-			.rpc_get_block_streaming(hash, order)
+			.rpc_get_block_streaming_scheme(hash, scheme_id, order)
 			.await?;
 		Ok(self.decrypt_block_stream(raw_block))
 	}

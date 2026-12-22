@@ -56,12 +56,19 @@ garage:
       bindAddr: "[::]:3900"
       region: "garage"
       rootDomain: ".s3.garage.tld"
+      # -- Accept If-Match / If-None-Match on writes although they are not atomic across nodes.
+      # See [here](https://garagehq.deuxfleurs.fr/documentation/reference-manual/configuration/#s3_api_allow_non_atomic_conditional_writes).
+      allowNonAtomicConditionalWrites: false
     web:
       bindAddr: "[::]:3902"
       rootDomain: ".web.garage.tld"
       index: "index.html"
   admin:
     apiBindAddr: "[::]:3903"
+  wal:
+    # -- Single-node write-ahead log. Needs an image built with the `acid-wal` feature
+    # (release images do not include it) and singleNode: true.
+    enabled: false
 
   # -- Additional configuration to append to garage.toml. Use a multi-line string for custom config.
   # Example:

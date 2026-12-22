@@ -27,7 +27,9 @@ use garage_model::s3::version_table::*;
 
 use garage_api_common::common_error::CommonError;
 use garage_api_common::helpers::*;
-use garage_api_common::signature::checksum::{add_checksum_response_headers, X_AMZ_CHECKSUM_MODE};
+use garage_api_common::signature::checksum::{
+	add_multi_checksum_response_headers, X_AMZ_CHECKSUM_MODE,
+};
 
 use crate::api_server::ResBody;
 use crate::copy::*;
@@ -83,8 +85,9 @@ fn object_headers(
 	}
 
 	if checksum_mode.enabled {
-		resp = add_checksum_response_headers(
-			&meta_inner.checksum,
+		let all_checksums = meta_inner.all_checksums();
+		resp = add_multi_checksum_response_headers(
+			&all_checksums,
 			meta_inner.checksum_type,
 			composite_checksum_part_count(version, version_meta, meta_inner)?,
 			resp,
@@ -500,20 +503,67 @@ pub fn full_object_byte_stream(
 						garage2.version_table.get(&version_uuid, &EmptyKey).await
 					});
 
-					let stream_block_0 = encryption
-						.get_block(&garage, &first_block_hash, Some(order_stream.order(0)))
-						.await?;
+					// The first block is asked for before the version is known,
+					// to save a round trip, so its scheme is not known yet: it is
+					// tried as a replicated block, and if that fails, read under
+					// the scheme which the version records for it
+					let first_try = encryption
+						.get_block(&garage, &first_block_hash, 0, Some(order_stream.order(0)))
+						.await;
+
+					let version = version_fut.await.unwrap()?.ok_or(Error::NoSuchKey)?;
+					check_version_not_deleted(&version)?;
+
+					let stream_block_0 = match first_try {
+						Ok(s) => s,
+						Err(e) => match version
+							.blocks
+							.items()
+							.first()
+							.map(|(_, vb)| vb.scheme_id)
+							.filter(|id| *id != 0)
+						{
+							Some(scheme_id) => {
+								encryption
+									.get_block(
+										&garage,
+										&first_block_hash,
+										scheme_id,
+										Some(order_stream.order(0)),
+									)
+									.await?
+							}
+							None => return Err(e.into()),
+						},
+					};
+
+					let vb0 = version
+						.blocks
+						.items()
+						.first()
+						.ok_or_internal_error("version has no first block")?
+						.1;
+					let stream_block_0 =
+						slice_block_stream(stream_block_0, vb0.block_offset.unwrap_or(0), vb0.size);
 
 					tx.send(stream_block_0)
 						.await
 						.ok_or_message("channel closed")?;
 
-					let version = version_fut.await.unwrap()?.ok_or(Error::NoSuchKey)?;
-					check_version_not_deleted(&version)?;
 					for (i, (_, vb)) in version.blocks.items().iter().enumerate().skip(1) {
 						let stream_block_i = encryption
-							.get_block(&garage, &vb.hash, Some(order_stream.order(i as u64)))
+							.get_block(
+								&garage,
+								&vb.hash,
+								vb.scheme_id,
+								Some(order_stream.order(i as u64)),
+							)
 							.await?;
+						let stream_block_i = slice_block_stream(
+							stream_block_i,
+							vb.block_offset.unwrap_or(0),
+							vb.size,
+						);
 						tx.send(stream_block_i)
 							.await
 							.ok_or_message("channel closed")?;
@@ -755,8 +805,15 @@ fn body_from_blocks_range(
 		match async {
 			for (i, (block, block_offset)) in blocks.iter().enumerate() {
 				let block_stream = encryption
-					.get_block(&garage, &block.hash, Some(order_stream.order(i as u64)))
+					.get_block(
+						&garage,
+						&block.hash,
+						block.scheme_id,
+						Some(order_stream.order(i as u64)),
+					)
 					.await?;
+				let block_stream =
+					slice_block_stream(block_stream, block.block_offset.unwrap_or(0), block.size);
 				let block_stream = block_stream
 					.scan(*block_offset, move |chunk_offset, chunk| {
 						let r = match chunk {
@@ -810,6 +867,34 @@ fn body_from_blocks_range(
 	});
 
 	response_body_from_block_stream(rx)
+}
+
+pub(crate) fn slice_block_stream(stream: ByteStream, phys_offset: u64, len: u64) -> ByteStream {
+	let phys_end = phys_offset.saturating_add(len);
+	let sliced = stream
+		.scan(0u64, move |pos, chunk| {
+			let r = match chunk {
+				Ok(bytes) => {
+					let chunk_len = bytes.len() as u64;
+					let chunk_start = *pos;
+					let chunk_end = chunk_start + chunk_len;
+					*pos = chunk_end;
+					if chunk_start >= phys_end {
+						None
+					} else if chunk_end <= phys_offset {
+						Some(None)
+					} else {
+						let start = phys_offset.saturating_sub(chunk_start) as usize;
+						let end = std::cmp::min(phys_end - chunk_start, chunk_len) as usize;
+						Some(Some(Ok(bytes.slice(start..end))))
+					}
+				}
+				Err(e) => Some(Some(Err(e))),
+			};
+			futures::future::ready(r)
+		})
+		.filter_map(futures::future::ready);
+	Box::pin(sliced)
 }
 
 fn response_body_from_block_stream(rx: mpsc::Receiver<ByteStream>) -> ResBody {

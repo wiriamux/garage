@@ -76,7 +76,59 @@ mod v09 {
 	}
 }
 
-pub use v09::*;
+/// Fork format: parts may carry checksum algorithms unknown to older binaries
+mod v3 {
+	use garage_util::crdt;
+	use garage_util::data::Uuid;
+	use serde::{Deserialize, Serialize};
+
+	use super::v09;
+	pub use v09::{MpuPart, MpuPartKey};
+
+	/// A part of a multipart upload
+	#[derive(PartialEq, Eq, Clone, Debug, Serialize, Deserialize)]
+	pub struct MultipartUpload {
+		/// Partition key = Upload id = UUID of the object version
+		pub upload_id: Uuid,
+
+		/// The timestamp at which the multipart upload was created
+		pub timestamp: u64,
+		/// Is this multipart upload deleted
+		/// The `MultipartUpload` is marked as deleted as soon as the
+		/// multipart upload is either completed or aborted
+		pub deleted: crdt::Bool,
+		/// List of uploaded parts, key = (part number, timestamp)
+		/// In case of retries, all versions for each part are kept
+		/// Everything is cleaned up only once the `MultipartUpload` is marked deleted
+		pub parts: crdt::Map<MpuPartKey, MpuPart>,
+
+		// Back link to bucket+key so that we can find the object this mpu
+		// belongs to and check whether it is still valid
+		/// Bucket in which the related object is stored
+		pub bucket_id: Uuid,
+		/// Key in which the related object is stored
+		pub key: String,
+	}
+
+	impl garage_util::migrate::Migrate for MultipartUpload {
+		const VERSION_MARKER: &'static [u8] = b"GwF1s3mpu";
+
+		type Previous = v09::MultipartUpload;
+
+		fn migrate(old: v09::MultipartUpload) -> MultipartUpload {
+			MultipartUpload {
+				upload_id: old.upload_id,
+				timestamp: old.timestamp,
+				deleted: old.deleted,
+				parts: old.parts,
+				bucket_id: old.bucket_id,
+				key: old.key,
+			}
+		}
+	}
+}
+
+pub use v3::*;
 
 impl Ord for MpuPartKey {
 	fn cmp(&self, other: &Self) -> std::cmp::Ordering {

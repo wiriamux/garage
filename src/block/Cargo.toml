@@ -14,10 +14,12 @@ path = "lib.rs"
 # See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
 
 [dependencies]
+garage_failpoint.workspace = true
 garage_db.workspace = true
 garage_net.workspace = true
 garage_rpc.workspace = true
 garage_util.workspace = true
+garage_wal = { workspace = true, optional = true }
 
 opentelemetry.workspace = true
 
@@ -28,6 +30,8 @@ bytesize.workspace = true
 hex.workspace = true
 tracing.workspace = true
 rand.workspace = true
+crc-fast.workspace = true
+reed-solomon-simd.workspace = true
 
 async-compression.workspace = true
 zstd.workspace = true
@@ -39,11 +43,13 @@ tokio.workspace = true
 tokio-util.workspace = true
 
 [dev-dependencies]
+garage_failpoint = { workspace = true, features = ["enabled"] }
 garage_db = { workspace = true, features = ["lmdb"] }
 mktemp.workspace = true
 
 [features]
 system-libs = ["zstd/pkg-config"]
+acid-wal = ["dep:garage_wal", "garage_db/acid-wal"]
 
 [lints]
 workspace = true
